@@ -1,0 +1,1 @@
+"""NovelBuddy application package."""
