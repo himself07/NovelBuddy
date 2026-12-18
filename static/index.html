@@ -27,6 +27,20 @@
       </div>
 
       <div class="topbar-actions">
+        <div class="main-menu-wrap">
+          <button class="icon-btn" id="main-menu-btn" title="主菜单" aria-label="主菜单">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7">
+              <path d="M4 7h16M4 12h16M4 17h16" />
+            </svg>
+          </button>
+          <div class="main-menu" id="main-menu" hidden>
+            <a class="menu-item" href="/admin">管理界面</a>
+            <a class="menu-item" href="/admin#model-section">模型配置</a>
+            <a class="menu-item" href="/admin#skills-section">技能 / 角色 / 工具</a>
+            <button class="menu-item" id="menu-import">导入参考作品</button>
+            <button class="menu-item" id="menu-inspirations">灵感本</button>
+          </div>
+        </div>
         <div class="engine-badge" id="engine-badge" title="模型状态">
           <span class="dot"></span><span class="engine-text">检测中</span>
         </div>
@@ -66,6 +80,14 @@
             <button class="mini-btn" id="open-import" title="导入参考作品">＋</button>
           </div>
           <div class="novel-list" id="kb-list"></div>
+        </div>
+
+        <div class="rail-section file-section" id="file-section" hidden>
+          <div class="rail-head">
+            <span>作品文件</span>
+            <button class="mini-btn" id="new-chapter" title="新增章节">＋</button>
+          </div>
+          <div class="file-list" id="file-list"></div>
         </div>
 
         <div class="rail-bottom">
@@ -115,8 +137,14 @@
                   <circle cx="11" cy="11" r="6.5" />
                   <path d="m16 16 4 4" />
                 </svg>
-                <input id="kb-query" placeholder="搜爽点：退婚打脸、越阶反杀、开篇金手指…" />
+                <input id="kb-query" placeholder="搜卡片：退婚打脸、越阶反杀、幕后操盘型、女老板破局…" />
               </div>
+              <select id="kb-kind" class="select" title="卡片粒度">
+                <option value="trope" selected>桥段卡</option>
+                <option value="story">故事卡</option>
+                <option value="character">人设卡</option>
+                <option value="">全部卡片</option>
+              </select>
               <select id="kb-type" class="select"></select>
               <select id="kb-precision" class="select" title="召回精度">
                 <option value="1">快召 · 标签</option>
@@ -130,6 +158,23 @@
             </div>
             <div class="kb-summary" id="kb-summary"></div>
             <div class="beat-grid" id="beat-grid"></div>
+          </div>
+
+          <div class="review-view" id="review-view" hidden>
+            <div class="review-head">
+              <div class="review-title">
+                <span class="rv-badge">改稿审阅</span>
+                <span class="rv-scope" id="review-scope">全文</span>
+                <span class="rv-count" id="review-count"></span>
+              </div>
+              <div class="review-actions">
+                <button class="line-btn" id="review-accept-all">全部接受</button>
+                <button class="line-btn" id="review-reject-all">全部放弃</button>
+                <button class="ghost-btn" id="review-close">返回编辑</button>
+              </div>
+            </div>
+            <div class="review-note" id="review-note" hidden></div>
+            <div class="paper review-paper" id="review-paper"></div>
           </div>
         </div>
 
@@ -160,13 +205,36 @@
               <button data-prompt="帮我找三个“当众退婚打脸”的桥段，说明结构差异">找三个退婚打脸的桥段</button>
               <button data-prompt="分析一下我编辑器里这段开篇的爽点密度，哪里需要补">诊断开篇节奏</button>
               <button data-prompt="我的主角被逐出师门十年后归来，帮我规划前八章的大纲">规划前八章大纲</button>
-              <button data-prompt="写一句反派当众羞辱主角的台词，要具体、有场合感">写一句反派的羞辱台词</button>
+              <button data-prompt="润色选中的这段，让冲突更早爆出来">改写选中的段落</button>
             </div>
           </div>
           <div class="messages" id="messages"></div>
         </div>
 
         <div class="composer">
+          <div class="ctx-panel" id="ctx-panel" hidden>
+            <div class="ctx-panel-head">
+              <span>加入对话上下文</span>
+              <button class="mini-btn" id="ctx-refresh" title="按当前正文刷新章节">⟳</button>
+            </div>
+            <div class="ctx-list" id="ctx-list"></div>
+            <div class="ctx-panel-foot">
+              <span class="ctx-limit">最多 3 章</span>
+              <button class="ghost-btn" id="ctx-clear">清空</button>
+              <button class="primary-btn" id="ctx-done">完成</button>
+            </div>
+          </div>
+          <div class="context-bar">
+            <button class="ctx-toggle" id="ctx-toggle">＋ 上下文</button>
+            <div class="ctx-chips" id="ctx-chips"></div>
+            <div class="ctx-chips" id="mention-chips"></div>
+          </div>
+          <div class="mention-panel" id="mention-panel" hidden>
+            <div class="mention-group" id="mention-chapters"></div>
+            <div class="mention-group" id="mention-beats"></div>
+            <div class="mention-empty" id="mention-empty" hidden>没有匹配的章节或卡片，继续输入试试。</div>
+            <div class="mention-hint">↑↓ 选择 · Enter 插入 · Esc 关闭</div>
+          </div>
           <div class="context-chip" id="context-chip" hidden></div>
           <div class="composer-box">
             <textarea id="chat-input" rows="1" placeholder="问灵感、要结构、诊断节奏…"></textarea>
@@ -176,7 +244,7 @@
               </svg>
             </button>
           </div>
-          <div class="composer-hint">Enter 发送 · Shift+Enter 换行</div>
+          <div class="composer-hint">Enter 发送 · Shift+Enter 换行 · 选中正文可直接让 agent 改在编辑器里</div>
         </div>
       </aside>
     </main>

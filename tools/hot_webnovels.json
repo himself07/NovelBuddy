@@ -1,0 +1,43 @@
+{
+  "updated": "2026-12-15",
+  "notice": "仅收录公开榜单的元信息（书名/作者/题材/状态），不含正文。现代网文受版权保护，请通过起点、番茄小说、晋江等官方渠道自行购买或按平台规则导出正文后再导入拆书。",
+  "sources": [
+    {
+      "name": "起点中文网人气榜/月票榜/畅销榜/留存榜",
+      "url": "https://www.qidian.com/rank",
+      "as_of": "2026-12-15"
+    },
+    {
+      "name": "番茄小说巅峰榜/完结榜",
+      "url": "https://fanqienovel.com/rank",
+      "as_of": "2026-12-15"
+    }
+  ],
+  "books": [
+    {"title": "请勿高考时渡劫", "author": "最白的乌鸦", "platform": "起点中文网", "genre": "都市", "status": "连载中", "signal": "2026-12-15 月票榜 NO.1 / 都市畅销榜 NO.1", "tags": ["都市", "渡劫", "重生"], "rank_url": "https://www.qidian.com/rank", "value": "都市开篇钩子与长期追读节奏样本"},
+    {"title": "玄鉴仙族", "author": "未核实", "platform": "起点中文网", "genre": "仙侠", "status": "连载中", "signal": "2026-12-15 月票榜 NO.2", "tags": ["家族", "修仙", "群像"], "rank_url": "https://www.qidian.com/rank", "value": "家族群像与长线升级结构"},
+    {"title": "让仙门再次伟大", "author": "未核实", "platform": "起点中文网", "genre": "仙侠", "status": "连载中", "signal": "2026-12-15 月票榜 NO.3", "tags": ["宗门", "经营", "反差"], "rank_url": "https://www.qidian.com/rank", "value": "宗门经营与身份反转结构"},
+    {"title": "神宠供应商", "author": "轻泉流响", "platform": "起点中文网", "genre": "轻小说", "status": "连载中", "signal": "2026-12-15 月票榜 NO.4 / 畅销榜 NO.1", "tags": ["御兽", "经营", "轻松"], "rank_url": "https://www.qidian.com/rank", "value": "御兽升级与商业经营爽点"},
+    {"title": "没钱修什么仙?", "author": "未核实", "platform": "起点中文网", "genre": "仙侠", "status": "连载中", "signal": "2026-12-15 月票榜 NO.5", "tags": ["搞笑", "修仙", "反差"], "rank_url": "https://www.qidian.com/rank", "value": "反套路修仙喜剧桥段"},
+    {"title": "剑烛大荒", "author": "未核实", "platform": "起点中文网", "genre": "玄幻", "status": "连载中", "signal": "2026-12-15 月票榜 NO.6", "tags": ["玄幻", "升级", "战斗"], "rank_url": "https://www.qidian.com/rank", "value": "高武战斗与越阶反杀节奏"},
+    {"title": "原来我是仙道天骄", "author": "未核实", "platform": "起点中文网", "genre": "仙侠", "status": "连载中", "signal": "2026-12-15 月票榜 NO.7", "tags": ["身份揭露", "仙侠"], "rank_url": "https://www.qidian.com/rank", "value": "身份揭露类爽点样本"},
+    {"title": "诡秘之主", "author": "爱潜水的乌贼", "platform": "起点中文网", "genre": "玄幻", "status": "已完结", "signal": "2026-12-15 月票榜 NO.8 / 长期畅销榜前列", "tags": ["克苏鲁", "序列", "群像", "伏笔"], "rank_url": "https://www.qidian.com/rank", "value": "长线伏笔、组织群像与身份揭露的结构范本"},
+    {"title": "夜无疆", "author": "辰东", "platform": "起点中文网", "genre": "玄幻", "status": "连载中", "signal": "2026-12-15 月票榜 NO.9", "tags": ["玄幻", "大世界", "升级"], "rank_url": "https://www.qidian.com/rank", "value": "宏大世界观与升级节奏样本"},
+    {"title": "1984:从川菜馆开始", "author": "未核实", "platform": "起点中文网", "genre": "都市", "status": "连载中", "signal": "2026-12-15 月票榜 NO.10", "tags": ["年代", "美食", "经营"], "rank_url": "https://www.qidian.com/rank", "value": "年代经营与日常爽点结构"},
+    {"title": "廓晋", "author": "榴弹怕水", "platform": "起点中文网", "genre": "历史", "status": "连载中", "signal": "2026-12-15 留存榜 NO.1", "tags": ["历史", "权谋", "争霸"], "rank_url": "https://www.qidian.com/rank", "value": "历史权谋与势力博弈故事卡"},
+    {"title": "武道!", "author": "未核实", "platform": "起点中文网", "genre": "玄幻", "status": "连载中", "signal": "2026-12-15 畅销榜 NO.7", "tags": ["武道", "升级", "战斗"], "rank_url": "https://www.qidian.com/rank", "value": "武道升级体系与打脸节奏"},
+    {"title": "宿命之环", "author": "爱潜水的乌贼", "platform": "起点中文网", "genre": "玄幻", "status": "已完结", "signal": "起点畅销榜前列", "tags": ["克苏鲁", "序列", "续作"], "rank_url": "https://www.qidian.com/rank", "value": "系列续作的设定迁移与伏笔回收"},
+    {"title": "绍宋", "author": "榴弹怕水", "platform": "起点中文网", "genre": "历史", "status": "已完结", "signal": "起点畅销榜前列", "tags": ["历史", "朝堂", "改革"], "rank_url": "https://www.qidian.com/rank", "value": "朝堂博弈与家国情绪释放"},
+    {"title": "神秘复苏", "author": "佛前献花", "platform": "起点中文网", "genre": "悬疑灵异", "status": "已完结", "signal": "起点畅销榜前列", "tags": ["灵异", "规则", "副本"], "rank_url": "https://www.qidian.com/rank", "value": "规则怪谈式副本与反转桥段"},
+    {"title": "大奉打更人", "author": "卖报小郎君", "platform": "起点中文网", "genre": "玄幻", "status": "已完结", "signal": "起点畅销榜前列", "tags": ["探案", "朝堂", "身份"], "rank_url": "https://www.qidian.com/rank", "value": "探案+朝堂双线与身份揭露"},
+    {"title": "赤心巡天", "author": "情何以甚", "platform": "起点中文网", "genre": "仙侠", "status": "连载中", "signal": "起点畅销榜前列", "tags": ["仙侠", "群像", "战争"], "rank_url": "https://www.qidian.com/rank", "value": "多方势力与战争群像"},
+    {"title": "轮回乐园", "author": "那一只蚊子", "platform": "起点中文网", "genre": "轻小说", "status": "连载中", "signal": "起点畅销榜前列", "tags": ["无限流", "副本", "战斗"], "rank_url": "https://www.qidian.com/rank", "value": "无限流副本闯关桥段密集"},
+    {"title": "异度旅社", "author": "未核实", "platform": "起点中文网", "genre": "玄幻", "status": "连载中", "signal": "2026-12-14 月票榜 NO.10", "tags": ["奇幻", "旅社", "单元"], "rank_url": "https://www.qidian.com/rank", "value": "单元式奇遇结构"},
+    {"title": "我不是戏神", "author": "三九音域", "platform": "番茄小说", "genre": "都市高武", "status": "已完结", "signal": "番茄巅峰榜头部，约400万字，2026-04 完结", "tags": ["都市高武", "戏曲", "克系", "智斗"], "rank_url": "https://fanqienovel.com/rank", "value": "戏曲+克系世界观，智斗与成神线"},
+    {"title": "诸神愚戏", "author": "一月九十秋", "platform": "番茄小说", "genre": "奇幻", "status": "已完结", "signal": "番茄巅峰榜，约368.7万字，2026-01 完结", "tags": ["信仰游戏", "欺诈", "无系统"], "rank_url": "https://fanqienovel.com/rank", "value": "神明博弈设定与骚操作反转"},
+    {"title": "凡骨", "author": "壹更大师", "platform": "番茄小说", "genre": "仙侠", "status": "已完结", "signal": "番茄巅峰榜，约830.4万字，2026-07 完结", "tags": ["凡人流", "修仙", "慢热"], "rank_url": "https://fanqienovel.com/rank", "value": "无碾压金手指的扎实升级线"},
+    {"title": "十日终焉", "author": "杀虫队队员", "platform": "番茄小说", "genre": "悬疑脑洞", "status": "已完结", "signal": "番茄阅读榜头部，约320.1万字，2025-10 完结", "tags": ["无限流", "规则怪谈", "群像", "推理"], "rank_url": "https://fanqienovel.com/rank", "value": "死亡游戏副本与推理反转高密度"},
+    {"title": "我的26岁女房客", "author": "超级大坦克科比", "platform": "番茄小说", "genre": "都市日常", "status": "已完结", "signal": "番茄完本榜前列，约205万字", "tags": ["都市", "现实言情", "第一人称"], "rank_url": "https://fanqienovel.com/rank", "value": "都市情感冲突与人物关系推进"},
+    {"title": "废土黑作坊:从造一级弹开始", "author": "狗儿书", "platform": "番茄小说", "genre": "科幻末世", "status": "连载中", "signal": "番茄新书榜/阅读榜头部", "tags": ["废土", "军火经营", "求生"], "rank_url": "https://fanqienovel.com/rank", "value": "末世经营与资源升级结构"}
+  ]
+}

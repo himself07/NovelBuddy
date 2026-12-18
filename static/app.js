@@ -35,6 +35,15 @@
     jobTimer: null,
     selection: '',
     session: store.get('nb.session', ''),
+    chapterCache: [],
+    contextChapters: [],
+    reviewEditId: null,
+    mentions: [],
+    mentionBeats: [],
+    mentionIdx: 0,
+    files: null,
+    currentFile: null,
+    watchingJobId: null,
   };
 
   if (!state.session) {
@@ -186,7 +195,7 @@
   function applyFont() {
     document.documentElement.style.setProperty('--editor-size', state.fontSize + 'px');
     $('#font-value').textContent = state.fontSize;
-    autoGrow($('#editor'));
+    resetEditorHeight();
   }
 
   // ---------------------------------------------------------------- novels
@@ -200,22 +209,32 @@
     state.kbs = novels.filter((n) => n.kind === 'kb');
     renderNovelLists();
     if (stats) {
-      $('#rail-stats').textContent = `${stats.novels} 部参考作品 · ${stats.beats} 张爽点卡`;
+      $('#rail-stats').textContent =
+        `${stats.novels} 部参考作品 · ${stats.cards} 张卡片（桥段 ${stats.beats} / 故事 ${stats.stories} / 人设 ${stats.characters}）`;
     }
   }
 
   function novelItem(n, active) {
-    const status = n.status === 'processing' ? 'processing' : '';
-    const meta = n.kind === 'kb'
-      ? (status ? '拆解中…' : `${n.beats || 0} 个爽点 · ${n.word_count || 0} 字`)
-      : `${n.word_count || 0} 字`;
-    return `<button class="novel-item ${active ? 'active' : ''}" data-id="${n.id}">
-      <span class="ni-dot ${n.kind} ${status}"></span>
-      <span class="ni-body">
-        <span class="ni-title">${escapeHtml(n.title)}</span>
-        <span class="ni-meta">${meta}</span>
-      </span>
-    </button>`;
+    const status = n.status === 'processing' ? 'processing'
+      : (n.status === 'interrupted' ? 'interrupted' : '');
+    let meta;
+    if (n.kind === 'kb') {
+      if (status === 'processing') meta = '拆解中…';
+      else if (status === 'interrupted') meta = `拆解中断 · ${n.beats || 0} 张卡`;
+      else meta = `${n.beats || 0} 桥段 · ${n.stories || 0} 故事 · ${n.characters || 0} 人设 · ${n.word_count || 0} 字`;
+    } else {
+      meta = `${n.word_count || 0} 字`;
+    }
+    return `<div class="novel-item ${active ? 'active' : ''}" data-id="${n.id}">
+      <button class="novel-main" type="button">
+        <span class="ni-dot ${n.kind} ${status}"></span>
+        <span class="ni-body">
+          <span class="ni-title">${escapeHtml(n.title)}</span>
+          <span class="ni-meta">${meta}</span>
+        </span>
+      </button>
+      <button class="ni-del" type="button" data-del-novel="${n.id}" title="删除作品" aria-label="删除作品">×</button>
+    </div>`;
   }
 
   function renderNovelLists() {
@@ -231,6 +250,15 @@
   async function selectNovel(id) {
     if (!id) return;
     await flushSave();
+    closeReview();
+    state.contextChapters = [];
+    state.chapterCache = [];
+    state.mentions = [];
+    state.mentionBeats = [];
+    renderCtxChips();
+    renderMentionChips();
+    $('#ctx-panel').hidden = true;
+    $('#mention-panel').hidden = true;
     const novel = await api(`/api/novels/${id}`);
     state.current = novel;
     store.set('nb.lastNovel', id);
@@ -242,24 +270,25 @@
     renderChatEmpty();
 
     if (novel.kind === 'kb') {
+      $('#file-section').hidden = true;
+      state.files = null;
+      state.currentFile = null;
       $('#editor-view').hidden = true;
       $('#kb-view').hidden = false;
-      $('#foot-hint').textContent = '点击卡片查看完整爽点结构';
+      $('#foot-hint').textContent = '按桥段卡 / 故事卡 / 人设卡三种粒度查看';
       $('#word-count').textContent = `${novel.word_count || 0} 字`;
-      $('#doc-meta').textContent = `${novel.chapters || 0} 章 · ${novel.beats || 0} 个爽点 · ${novel.word_count || 0} 字`;
+      $('#doc-meta').textContent =
+        `${novel.chapters || 0} 章 · 桥段 ${novel.beats || 0} · 故事 ${novel.stories || 0} · 人设 ${novel.characters || 0} · 质量均分 ${novel.avg_quality || 0}`;
       $('#save-state').textContent = '参考作品';
       await loadBeats();
+      syncKbJob(novel);
     } else {
       $('#editor-view').hidden = false;
       $('#kb-view').hidden = true;
       $('#foot-hint').textContent = 'Enter 自动缩进 · Tab 插入两个全角空格';
-      const editor = $('#editor');
-      editor.value = novel.content || '';
-      autoGrow(editor);
-      updateWordCount();
-      $('#save-state').textContent = '已保存';
-      renderHero();
       renderActions();
+      await loadWorkspace(novel);
+      renderHero();
     }
     updateContextChip();
     $('#chat-input').focus({ preventScroll: true });
@@ -269,10 +298,32 @@
     const box = $('#doc-actions');
     if (!state.current) { box.innerHTML = ''; return; }
     if (state.current.kind === 'kb') {
-      box.innerHTML = `<button class="line-btn" id="btn-reextract">重新拆书</button>`;
-    } else {
-      box.innerHTML = `<button class="line-btn" id="btn-format">一键排版</button>`;
+      const job = state.current.latest_job;
+      const activeJob = job && (job.status === 'queued' || job.status === 'running');
+      const resumable = job && job.resumable && !activeJob && job.status !== 'done';
+      if (activeJob) {
+        box.innerHTML = `<button class="line-btn" id="btn-cancel-job">取消拆解</button>`;
+      } else if (resumable) {
+        box.innerHTML = `<button class="line-btn" id="btn-resume-job">继续拆解</button>
+          <button class="line-btn" id="btn-reextract-force">从头重拆</button>`;
+      } else {
+        box.innerHTML = `<button class="line-btn" id="btn-reextract">重新拆书</button>`;
+      }
+      return;
     }
+    box.innerHTML = `<div class="tools-wrap">
+      <button class="line-btn" id="btn-tools">工具 ▾</button>
+      <div class="tools-menu" id="tools-menu" hidden>
+        <button data-tool="history">版本历史</button>
+        <button data-tool="rules">本书规则</button>
+        <button data-tool="batch">批量替换</button>
+        <button data-tool="search">全书检索</button>
+        <button data-tool="lint">一致性检查</button>
+        <button data-tool="story">写作工程</button>
+        <button data-tool="sync">同步记忆</button>
+      </div>
+    </div>
+    <button class="line-btn" id="btn-format">一键排版</button>`;
   }
 
   function renderHero() {
@@ -282,23 +333,211 @@
     hero.classList.toggle('hidden', !empty);
   }
 
+  // ---------------------------------------------------------------- workspace files
+
+  async function loadWorkspace(novel) {
+    state.files = null;
+    state.currentFile = null;
+    $('#file-list').innerHTML = '';
+    $('#file-section').hidden = false;
+    try {
+      const res = await api(`/api/novels/${novel.id}/files`);
+      state.files = res.tree;
+    } catch (err) {
+      toast(err.message, 'error');
+      state.files = { 章节: [], 构思: [], 记忆: [], 追踪: [] };
+    }
+    renderFileList();
+    const chapters = state.files['章节'] || [];
+    const all = [
+      ...chapters,
+      ...(state.files['构思'] || []),
+      ...(state.files['记忆'] || []),
+    ];
+    const last = store.get(`nb.file.${novel.id}`, '');
+    const target = all.find((f) => f.path === last) || chapters[0]
+      || (state.files['构思'] || [])[0];
+    if (target) {
+      await openFile(target.path, { force: true });
+    } else {
+      editor.value = '';
+      resetEditorHeight();
+      updateWordCount();
+      updateDocMeta();
+      renderHero();
+      $('#save-state').textContent = '—';
+    }
+  }
+
+  async function refreshFileTree() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    try {
+      const res = await api(`/api/novels/${state.current.id}/files`);
+      state.files = res.tree;
+      renderFileList();
+    } catch { /* ignore */ }
+  }
+
+  function renderFileList() {
+    const section = $('#file-section');
+    const box = $('#file-list');
+    if (!section || !box) return;
+    if (!state.current || state.current.kind !== 'draft' || !state.files) {
+      section.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    section.hidden = false;
+    const folders = ['章节', '构思', '记忆', '追踪'];
+    box.innerHTML = folders.map((folder) => {
+      const items = state.files[folder] || [];
+      if (!items.length) return '';
+      return `<div class="file-group">
+        <div class="fg-title">${folder}</div>
+        ${items.map((f) => `<button class="file-item ${state.currentFile && state.currentFile.path === f.path ? 'active' : ''}"
+            data-file="${escapeHtml(f.path)}" title="${escapeHtml(f.path)}">
+          <span class="fi-name">${escapeHtml(f.title)}</span>
+          <span class="fi-words">${f.word_count || 0}</span>
+        </button>`).join('')}
+      </div>`;
+    }).join('');
+  }
+
+  async function openFile(path, opts = {}) {
+    if (!path || !state.current || state.current.kind !== 'draft') return;
+    if (state.currentFile && state.currentFile.path === path && !opts.force) return;
+    if (!opts.force) await flushSave();
+    try {
+      const res = await api(
+        `/api/novels/${state.current.id}/file?path=${encodeURIComponent(path)}`,
+      );
+      state.currentFile = {
+        path: res.path,
+        content: res.content,
+        title: res.path.split('/').pop().replace(/\.(md|json)$/, ''),
+        folder: res.path.split('/')[0],
+      };
+      editor.value = res.content;
+      resetEditorHeight();
+      updateWordCount();
+      updateDocMeta();
+      renderHero();
+      renderFileList();
+      $('#save-state').textContent = '已保存';
+      store.set(`nb.file.${state.current.id}`, res.path);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  function updateDocMeta() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    let total = 0;
+    if (state.files) {
+      for (const folder of ['章节', '构思', '记忆']) {
+        for (const f of (state.files[folder] || [])) total += f.word_count || 0;
+      }
+    }
+    $('#doc-meta').textContent = state.currentFile
+      ? `${state.currentFile.path} · ${wordCount(editor.value)} 字 · 全书 ${total} 字`
+      : `全书 ${total} 字`;
+  }
+
+  function sanitizeFileName(name) {
+    return String(name || '').replace(/[\\/:*?"<>|\n\r\t]/g, '_').trim() || '未命名';
+  }
+
+  function nextChapterTitle() {
+    let max = 0;
+    for (const f of state.files?.['章节'] || []) {
+      const m = f.title.match(/第\s*([0-9]+)\s*[章回节卷]/);
+      if (m) max = Math.max(max, Number(m[1]));
+    }
+    return `第${max + 1}章`;
+  }
+
+  function openNewChapter() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    openModal(`
+      <div class="modal-head">
+        <div style="flex:1"><h3>新增章节</h3><p>每章一个文件，文件名就是章节名。</p></div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label>章节名</label>
+          <input id="chapter-title" type="text" value="${escapeHtml(nextChapterTitle())}" />
+        </div>
+        <div class="field">
+          <label>开头（可选，正文不含标题行）</label>
+          <textarea id="chapter-body" class="rules-text" placeholder="先把这一章的第一段写下来，也可以留空。"></textarea>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" data-close>取消</button>
+        <button class="primary-btn" id="chapter-create">创建</button>
+      </div>
+    `);
+    const root = $('#modal-root');
+    root.querySelector('#chapter-title').focus();
+    root.querySelector('#chapter-create').addEventListener('click', async () => {
+      const title = root.querySelector('#chapter-title').value.trim() || nextChapterTitle();
+      const body = root.querySelector('#chapter-body').value.trim();
+      const path = `章节/${sanitizeFileName(title)}.md`;
+      const content = body ? `${title}\n${body}` : `${title}\n`;
+      try {
+        await api(`/api/novels/${state.current.id}/files`, jsonReq('POST', { path, content }));
+        closeModal();
+        await refreshFileTree();
+        await openFile(path, { force: true });
+        toast('已新增章节');
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  }
+
+  async function jumpToResult(path, position, len) {
+    closeModal();
+    if (state.reviewEditId) closeReview();
+    if (path && (!state.currentFile || state.currentFile.path !== path)) {
+      await openFile(path);
+    }
+    jumpTo(position, len);
+  }
+
+  $('#file-list').addEventListener('click', (e) => {
+    const item = e.target.closest('[data-file]');
+    if (item) openFile(item.dataset.file);
+  });
+
+  $('#new-chapter').addEventListener('click', openNewChapter);
+
   // ---------------------------------------------------------------- editor
 
   const editor = $('#editor');
 
-  function autoGrow(el) {
+  function autoGrow(el, opts = {}) {
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = Math.max(el.scrollHeight, 260) + 'px';
+    const target = Math.max(el.scrollHeight, 260);
+    const current = parseFloat(el.style.height) || 0;
+    if (opts.shrink === false) {
+      if (target <= current + 1) return;
+      el.style.height = target + 'px';
+      return;
+    }
+    if (Math.abs(target - current) < 1) return;
+    el.style.height = target + 'px';
+  }
+
+  function resetEditorHeight() {
+    editor.style.height = 'auto';
+    editor.style.height = Math.max(editor.scrollHeight, 260) + 'px';
   }
 
   function updateWordCount() {
     const count = wordCount(editor.value);
     $('#word-count').textContent = `${count} 字`;
     if (state.current && state.current.kind === 'draft') {
-      $('#doc-meta').textContent = state.current.genre
-        ? `题材：${state.current.genre} · ${count} 字`
-        : `${count} 字`;
+      updateDocMeta();
     }
   }
 
@@ -329,9 +568,9 @@
 
   editor.addEventListener('input', () => {
     if (!state.current || state.current.kind !== 'draft') return;
-    state.current.content = editor.value;
+    if (state.currentFile) state.currentFile.content = editor.value;
     updateWordCount();
-    autoGrow(editor);
+    autoGrow(editor, { shrink: false });
     renderHero();
     scheduleSave();
     updateContextChip();
@@ -347,22 +586,28 @@
   }
 
   async function saveNow() {
-    if (!state.current || state.current.kind !== 'draft' || state.saving) return;
+    if (!state.current || state.current.kind !== 'draft'
+        || !state.currentFile || state.saving) return;
     state.saving = true;
     try {
-      const updated = await api(`/api/novels/${state.current.id}`, jsonReq('PUT', {
+      const updated = await api(`/api/novels/${state.current.id}/file`, jsonReq('PUT', {
+        path: state.currentFile.path,
         content: editor.value,
-        title: $('#doc-title').value.trim() || '未命名作品',
       }));
-      state.current.content = updated.content;
-      state.current.word_count = updated.word_count;
-      state.current.title = updated.title;
+      state.currentFile.content = editor.value;
+      state.current.word_count = updated.total_word_count;
+      const entry = (state.files?.[state.currentFile.folder] || [])
+        .find((f) => f.path === state.currentFile.path);
+      if (entry) entry.word_count = updated.word_count;
       $('#save-state').textContent = '已保存';
+      updateDocMeta();
+      const words = document.querySelector('.file-item.active .fi-words');
+      if (words) words.textContent = updated.word_count;
       const item = state.drafts.find((n) => n.id === state.current.id);
       if (item) {
-        item.word_count = updated.word_count;
-        item.title = updated.title;
-        renderNovelLists();
+        item.word_count = updated.total_word_count;
+        const meta = document.querySelector(`.novel-item[data-id="${state.current.id}"] .ni-meta`);
+        if (meta) meta.textContent = `${updated.total_word_count} 字`;
       }
     } catch (err) {
       $('#save-state').textContent = '保存失败';
@@ -374,7 +619,8 @@
 
   async function flushSave() {
     clearTimeout(state.saveTimer);
-    if (state.current && state.current.kind === 'draft' && state.current.content !== editor.value) {
+    if (state.current && state.current.kind === 'draft' && state.currentFile
+        && state.currentFile.content !== editor.value) {
       await saveNow();
     }
   }
@@ -393,19 +639,55 @@
 
   $('#doc-actions').addEventListener('click', async (e) => {
     if (!state.current) return;
+    if (e.target.id === 'btn-tools') {
+      const menu = $('#tools-menu');
+      if (menu) menu.hidden = !menu.hidden;
+      return;
+    }
+    const tool = e.target.closest('[data-tool]');
+    if (tool) {
+      const menu = $('#tools-menu');
+      if (menu) menu.hidden = true;
+      const actions = {
+        history: openHistory,
+        rules: openRules,
+        batch: openBatchReplace,
+        search: openSearch,
+        lint: openLint,
+        story: openStoryState,
+        sync: syncMemory,
+      };
+      const fn = actions[tool.dataset.tool];
+      if (fn) await fn();
+      return;
+    }
     if (e.target.id === 'btn-format') {
       try {
+        await flushSave();
         const res = await api(`/api/novels/${state.current.id}/indent`, { method: 'POST' });
-        editor.value = res.content;
-        state.current.content = res.content;
-        autoGrow(editor);
-        updateWordCount();
+        if (state.current.kind === 'draft' && state.currentFile) {
+          await openFile(state.currentFile.path, { force: true });
+          await refreshFileTree();
+        } else {
+          editor.value = res.content;
+          resetEditorHeight();
+          updateWordCount();
+        }
         $('#save-state').textContent = '已保存';
         toast('已按段落统一缩进');
       } catch (err) { toast(err.message, 'error'); }
     }
     if (e.target.id === 'btn-reextract') {
-      await reextract();
+      await reextract(false);
+    }
+    if (e.target.id === 'btn-reextract-force') {
+      await reextract(true);
+    }
+    if (e.target.id === 'btn-resume-job') {
+      await resumeExtraction();
+    }
+    if (e.target.id === 'btn-cancel-job') {
+      await cancelExtraction();
     }
   });
 
@@ -422,6 +704,12 @@
   // ---------------------------------------------------------------- knowledge base
 
   $('#kb-query').addEventListener('input', debounce(loadBeats, 320));
+  $('#kb-kind').addEventListener('change', () => {
+    const isTrope = $('#kb-kind').value === 'trope';
+    $('#kb-type').disabled = !isTrope;
+    if (!isTrope) $('#kb-type').value = '';
+    loadBeats();
+  });
   $('#kb-type').addEventListener('change', loadBeats);
   $('#kb-precision').addEventListener('change', loadBeats);
   $('#kb-scope').addEventListener('change', () => {
@@ -438,10 +726,13 @@
 
   async function loadBeats() {
     if (!state.current || state.current.kind !== 'kb') return;
+    const kind = $('#kb-kind').value;
     const params = new URLSearchParams({
       q: $('#kb-query').value.trim(),
-      type: $('#kb-type').value,
+      kind,
+      type: kind === 'trope' ? $('#kb-type').value : '',
       min_intensity: '0',
+      min_quality: '0',
       precision: $('#kb-precision').value,
       limit: '60',
     });
@@ -458,21 +749,30 @@
     const summary = $('#kb-summary');
     if (!res.results.length) {
       summary.textContent = `${res.label} · 没有命中`;
+      const hint = state.current.status === 'processing'
+        ? '这本书还在拆解中…'
+        : (state.current.status === 'interrupted'
+          ? '拆解中断了，点右上角「继续拆解」接着拆。'
+          : '换个粒度或关键词，或点右上角「重新拆书」。');
       grid.innerHTML = `<div class="empty-note" style="grid-column:1/-1">
-        没有命中卡片。${state.current.status === 'processing' ? '这本书还在拆解中…' : '换个关键词，或点右上角「重新拆书」。'}
+        没有命中卡片。${hint}
       </div>`;
       return;
     }
-    summary.textContent = `${res.label} · 命中 ${res.results.length} 条 · 强度加权排序`;
+    const quality = res.results.reduce((s, b) => s + (b.quality || 0), 0) / res.results.length;
+    summary.textContent = `${res.label} · 命中 ${res.results.length} 条 · 平均质量 ${quality.toFixed(0)} · 按可迁移性排序`;
     grid.innerHTML = res.results.map((b) => {
       const stars = Array.from({ length: 5 }, (_, i) =>
         `<i class="${i < b.intensity ? 'on' : ''}"></i>`).join('');
       const tags = (b.tags || []).slice(0, 3)
         .map((t) => `<span class="bc-tag">${escapeHtml(t)}</span>`).join('');
-      return `<button class="beat-card" data-id="${b.id}" style="--beat-color:${b.type_color}">
+      const kindName = b.kind_name || '桥段卡';
+      const typeLabel = b.kind === 'trope' ? (b.type_name || '') : '';
+      return `<button class="beat-card" data-id="${b.id}" style="--beat-color:${b.type_color || b.kind_color}">
         <div class="bc-head">
-          <span class="beat-type">${escapeHtml(b.type_name)}</span>
-          <span class="beat-int">${stars}</span>
+          <span class="kind-badge" style="--kind-color:${b.kind_color || b.type_color}">${escapeHtml(kindName)}</span>
+          ${typeLabel ? `<span class="beat-type">${escapeHtml(typeLabel)}</span>` : ''}
+          <span class="bc-quality" title="质量分">${Math.round(b.quality || 0)}</span>
         </div>
         <div class="bc-title">${escapeHtml(b.title)}</div>
         <div class="bc-summary">${escapeHtml(b.summary)}</div>
@@ -488,22 +788,164 @@
     if (card) openBeatModal(card.dataset.id);
   });
 
-  async function reextract() {
-    if (!state.current || state.current.kind !== 'kb') return;
+  function updateKbSummary(job) {
     const summary = $('#kb-summary');
-    summary.textContent = '已提交拆书任务…';
+    if (!summary || !job) return;
+    const pct = Math.round(Math.max(0, Math.min(1, job.progress || 0)) * 100);
+    summary.textContent = `${job.message || '处理中'} · ${pct}%`;
+  }
+
+  function syncKbJob(novel) {
+    if (!novel || novel.kind !== 'kb') return;
+    const job = novel.latest_job;
+    renderActions();
+    if (!job) return;
+    if (job.status === 'queued' || job.status === 'running') {
+      watchJob(job.id, novel.id, { mode: 'kb' });
+      return;
+    }
+    if (job.status === 'interrupted' || job.status === 'canceled' || job.status === 'error') {
+      const summary = $('#kb-summary');
+      if (summary) {
+        summary.textContent = `${job.message || '拆解中断'}${job.resumable ? ' · 可继续拆解' : ''}`;
+      }
+    }
+  }
+
+  async function refreshKbNovel(novelId, { reloadBeats = false } = {}) {
     try {
-      const { job_id } = await api(`/api/kb/${state.current.id}/extract?use_llm=true`, { method: 'POST' });
-      await pollJob(job_id, (p, msg) => {
-        summary.textContent = `${msg} · ${Math.round(p * 100)}%`;
+      const novel = await api(`/api/novels/${novelId}`);
+      if (!state.current || state.current.id !== novelId) return;
+      state.current = novel;
+      renderNovelLists();
+      renderActions();
+      $('#doc-meta').textContent =
+        `${novel.chapters || 0} 章 · 桥段 ${novel.beats || 0} · 故事 ${novel.stories || 0} · 人设 ${novel.characters || 0} · 质量均分 ${novel.avg_quality || 0}`;
+      if (reloadBeats) await loadBeats();
+    } catch { /* ignore */ }
+  }
+
+  async function watchJob(jobId, novelId, opts = {}) {
+    if (state.watchingJobId === jobId) return null;
+    state.watchingJobId = jobId;
+    try {
+      const job = await pollJob(jobId, (p, msg, j) => {
+        if (opts.onProgress) opts.onProgress(p, msg, j);
+        if (!state.current || state.current.id !== novelId) return;
+        state.current.latest_job = {
+          ...(state.current.latest_job || {}),
+          id: j.id,
+          status: j.status,
+          progress: j.progress,
+          message: j.message,
+          updated_at: j.updated_at,
+          resumable: j.resumable,
+        };
+        if (opts.mode === 'kb') updateKbSummary(j);
       });
-      toast('拆解完成');
+      if (state.current && state.current.id === novelId) toast('拆解完成');
       await refreshNovels();
-      await selectNovel(state.current.id);
+      if (state.current && state.current.id === novelId) await selectNovel(novelId);
+      return job;
     } catch (err) {
-      summary.textContent = '拆解失败';
+      const job = err.job || null;
+      if (state.current && state.current.id === novelId && job) {
+        state.current.latest_job = {
+          id: job.id,
+          status: job.status,
+          progress: job.progress,
+          message: job.message,
+          updated_at: job.updated_at,
+          resumable: job.resumable,
+        };
+      }
+      if (err.status === 'canceled') {
+        toast(job ? (job.message || '已取消') : '已取消');
+      } else if (job) {
+        const tail = job.resumable ? '（进度已保存，可继续拆解）' : '';
+        toast((job.message || err.message || '拆解失败') + tail,
+          job.status === 'interrupted' ? '' : 'error');
+      } else if (!opts.quiet) {
+        toast(err.message, 'error');
+      }
+      await refreshNovels();
+      if (state.current && state.current.id === novelId) {
+        await refreshKbNovel(novelId, { reloadBeats: !!(job && job.status !== 'error') });
+        if (job) {
+          const summary = $('#kb-summary');
+          if (summary) {
+            summary.textContent = `${job.message || '拆解中断'}${job.resumable ? ' · 可继续拆解' : ''}`;
+          }
+        }
+      }
+      return null;
+    } finally {
+      if (state.watchingJobId === jobId) state.watchingJobId = null;
+    }
+  }
+
+  async function reextract(force = false) {
+    if (!state.current || state.current.kind !== 'kb') return;
+    const novelId = state.current.id;
+    const summary = $('#kb-summary');
+    if (summary) summary.textContent = force ? '已提交重新拆书任务…' : '已提交拆书任务…';
+    try {
+      const query = `use_llm=true${force ? '&force=true' : ''}`;
+      const { job_id } = await api(`/api/kb/${novelId}/extract?${query}`, { method: 'POST' });
+      if (state.current && state.current.id === novelId) {
+        state.current.latest_job = {
+          id: job_id,
+          status: 'queued',
+          progress: 0,
+          message: '排队中',
+          updated_at: new Date().toISOString(),
+          resumable: true,
+        };
+        renderActions();
+      }
+      await refreshNovels();
+      await watchJob(job_id, novelId, { mode: 'kb' });
+    } catch (err) {
+      if (summary) summary.textContent = '拆解失败';
       toast(err.message, 'error');
     }
+  }
+
+  async function resumeExtraction() {
+    if (!state.current || state.current.kind !== 'kb') return;
+    const job = state.current.latest_job;
+    if (!job) return;
+    const novelId = state.current.id;
+    try {
+      const res = await api(`/api/jobs/${job.id}/resume`, { method: 'POST' });
+      if (state.current && state.current.id === novelId) {
+        state.current.latest_job = {
+          ...job,
+          id: res.job_id,
+          status: 'queued',
+          message: '继续拆解…',
+        };
+        renderActions();
+        const summary = $('#kb-summary');
+        if (summary) summary.textContent = '继续拆解…';
+      }
+      await refreshNovels();
+      await watchJob(res.job_id, novelId, { mode: 'kb' });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function cancelExtraction() {
+    if (!state.current || state.current.kind !== 'kb') return;
+    const job = state.current.latest_job;
+    if (!job) return;
+    try {
+      await api(`/api/jobs/${job.id}/cancel`, { method: 'POST' });
+      toast('已请求取消，正在保存进度…');
+      const summary = $('#kb-summary');
+      if (summary) summary.textContent = '正在取消…';
+    } catch (err) { toast(err.message, 'error'); }
   }
 
   // ---------------------------------------------------------------- beat modal
@@ -513,15 +955,94 @@
     try { beat = await api(`/api/beats/${id}`); }
     catch (err) { toast(err.message, 'error'); return; }
 
+    const kind = beat.kind || 'trope';
+    const payload = beat.payload || {};
+    const quality = Math.round(beat.quality || 0);
+    const kindColor = beat.kind_color || beat.type_color || '#7f7a6f';
     const stars = Array.from({ length: 5 }, (_, i) =>
       `<i class="${i < beat.intensity ? 'on' : ''}"></i>`).join('');
     const tags = (beat.tags || []).map((t) => `<span>${escapeHtml(t)}</span>`).join('');
+    const typeBadge = kind === 'trope'
+      ? `<span class="beat-type" style="--beat-color:${beat.type_color};color:${beat.type_color};background:${beat.type_color}18;border-color:${beat.type_color}33">${escapeHtml(beat.type_name)}</span>`
+      : '';
+
+    const section = (title, text) => text
+      ? `<div class="bd-section"><h4>${title}</h4><p>${escapeHtml(text)}</p></div>` : '';
+
+    let body = '';
+    let citePrompt = '';
+    let analyzePrompt = '';
+    let actionLabel = '用这个结构写一段';
+
+    if (kind === 'story') {
+      const steps = payload.steps || [];
+      const stepHtml = steps.map((s, i) => `
+        <div class="story-step">
+          <div class="ss-head"><b>${i + 1}</b><span>${escapeHtml(s.title || '')}</span></div>
+          <p>${escapeHtml(s.description || '')}</p>
+          ${(s.substeps || []).length ? `<ul>${s.substeps.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul>` : ''}
+        </div>`).join('');
+      const lines = payload.lines || {};
+      const impact = payload.impact || {};
+      body = `
+        ${section('故事梗概', beat.summary)}
+        ${section('主角目标', payload.goal)}
+        <div class="bd-section"><h4>剧情链条</h4><div class="story-steps">${stepHtml || '<p>（暂无分步）</p>'}</div></div>
+        ${section('最终结局', payload.outcome)}
+        ${(lines.bright || lines.dark) ? `<div class="bd-section"><h4>明暗双线</h4>
+          ${lines.bright ? `<p><strong>明线：</strong>${escapeHtml(lines.bright)}</p>` : ''}
+          ${lines.dark ? `<p><strong>暗线：</strong>${escapeHtml(lines.dark)}</p>` : ''}</div>` : ''}
+        ${(impact.characters || impact.plot || impact.world) ? `<div class="bd-section"><h4>事件结果与多维影响</h4>
+          ${impact.characters ? `<p><strong>角色：</strong>${escapeHtml(impact.characters)}</p>` : ''}
+          ${impact.plot ? `<p><strong>剧情：</strong>${escapeHtml(impact.plot)}</p>` : ''}
+          ${impact.world ? `<p><strong>格局：</strong>${escapeHtml(impact.world)}</p>` : ''}</div>` : ''}
+        <div class="bd-tags">${tags}</div>`;
+      citePrompt = `参考【故事卡·${beat.title}】的剧情链条和明暗双线，帮我设计一段适合我新书的多章剧情。保留节拍（立起期待→危机压迫→绝境蓄力→反转兑现），换掉事件载体和势力名称。`;
+      analyzePrompt = `把【故事卡·${beat.title}】拆成可执行的分章方案：每一章的冲突、信息差、断章钩子分别怎么安排？我的新书设定是：`;
+      actionLabel = '用这个蓝图搭卷纲';
+    } else if (kind === 'character') {
+      body = `
+        ${section('角色定位', payload.role)}
+        ${section('一句话概述', beat.summary)}
+        ${section('反差在哪', payload.contrast)}
+        <div class="bd-section"><h4>底线和软肋</h4>
+          ${payload.wants ? `<p><strong>图什么：</strong>${escapeHtml(payload.wants)}</p>` : ''}
+          ${payload.avoids ? `<p><strong>不干啥：</strong>${escapeHtml(payload.avoids)}</p>` : ''}
+          ${payload.flaws ? `<p><strong>有啥毛病：</strong>${escapeHtml(payload.flaws)}</p>` : ''}
+        </div>
+        <div class="bd-section"><h4>说话办事的习惯</h4>
+          ${payload.speech ? `<p><strong>说话：</strong>${escapeHtml(payload.speech)}</p>` : ''}
+          ${payload.action ? `<p><strong>办事：</strong>${escapeHtml(payload.action)}</p>` : ''}
+        </div>
+        ${section('在书里干啥用', payload.usage)}
+        ${(payload.evidence || []).length ? `<div class="bd-section"><h4>原文佐证</h4>
+          ${payload.evidence.map((e) => `<div class="bd-excerpt">${escapeHtml(e)}</div>`).join('')}</div>` : ''}
+        <div class="bd-tags">${tags}</div>`;
+      citePrompt = `参考【人设卡·${beat.title}】的行为逻辑，帮我设计一个适合我新书的人物。保留“表面怎样→实际怎样→遇事怎么做”，换掉身份、外貌和世界观。`;
+      analyzePrompt = `用【人设卡·${beat.title}】这个人物写一场戏：设计一个能同时展现他的反差、软肋和办事习惯的具体场景。我的新书设定是：`;
+      actionLabel = '用这个人设写一场戏';
+    } else {
+      body = `
+        ${section('桥段梗概', beat.summary)}
+        ${section('情绪钩子', payload.hook)}
+        ${section('核心冲突', payload.conflict)}
+        ${section('爽点释放', payload.release)}
+        ${section('局部闭环', payload.loop)}
+        ${section('爽感机制', beat.mechanism)}
+        ${section('可迁移模板', beat.template)}
+        <div class="bd-section"><h4>原文场景</h4><div class="bd-excerpt">${escapeHtml(beat.scene_text || beat.excerpt || '')}</div></div>
+        <div class="bd-tags">${tags}</div>`;
+      citePrompt = `参考【${beat.type_name || '桥段'}·${beat.title}】的结构，帮我设计一段适合我新书的类似桥段。只保留“压制→反转→反应”的节奏，换掉人物和世界观。`;
+      analyzePrompt = `把【${beat.title}】这个桥段拆成可执行的写作步骤：需要哪些前置铺垫、反转底牌、旁观者反应？我的主角设定是：`;
+    }
 
     openModal(`
       <div class="modal-head">
         <div style="flex:1">
           <div class="bd-head">
-            <span class="beat-type" style="--beat-color:${beat.type_color};color:${beat.type_color};background:${beat.type_color}18;border-color:${beat.type_color}33">${escapeHtml(beat.type_name)}</span>
+            <span class="kind-badge" style="--kind-color:${kindColor}">${escapeHtml(beat.kind_name || '桥段卡')}</span>
+            ${typeBadge}
+            <span class="bc-quality" title="质量分">${quality}</span>
             <span class="beat-int">${stars}</span>
             <span style="font-size:11px;color:var(--muted)">强度 ${beat.intensity}/5</span>
           </div>
@@ -530,15 +1051,9 @@
         </div>
         <button class="modal-close" data-close>×</button>
       </div>
-      <div class="modal-body beat-detail">
-        <div class="bd-section"><h4>剧情概要</h4><p>${escapeHtml(beat.summary)}</p></div>
-        <div class="bd-section"><h4>爽感机制</h4><p>${escapeHtml(beat.mechanism)}</p></div>
-        <div class="bd-section"><h4>可迁移模板</h4><p>${escapeHtml(beat.template)}</p></div>
-        <div class="bd-section"><h4>原文场景</h4><div class="bd-excerpt">${escapeHtml(beat.scene_text || beat.excerpt || '')}</div></div>
-        <div class="bd-tags">${tags}</div>
-      </div>
+      <div class="modal-body beat-detail">${body}</div>
       <div class="modal-foot">
-        <button class="line-btn" data-action="analyze">用这个结构写一段</button>
+        <button class="line-btn" data-action="analyze">${actionLabel}</button>
         <button class="primary-btn" data-action="cite">引用到对话</button>
       </div>
     `, { wide: true });
@@ -548,7 +1063,7 @@
       closeModal();
       switchMode('deep');
       const input = $('#chat-input');
-      input.value = `参考【${beat.type_name}·${beat.title}】的结构，帮我设计一段适合我新书的类似桥段。只保留“压制→反转→反应”的节奏，换掉人物和世界观。`;
+      input.value = citePrompt;
       autoGrowChat();
       input.focus();
     });
@@ -556,7 +1071,7 @@
       closeModal();
       switchMode('deep');
       const input = $('#chat-input');
-      input.value = `把【${beat.title}】这个爽点拆成可执行的写作步骤：需要哪些前置铺垫、反转底牌、旁观者反应？我的主角设定是：`;
+      input.value = analyzePrompt;
       autoGrowChat();
       input.focus();
     });
@@ -573,7 +1088,35 @@
     read_beat: '读取爽点卡',
     list_beat_types: '读取分类体系',
     analyze_draft: '分析草稿',
+    read_draft: '读取正文',
+    list_chapters: '查看章节',
+    read_chapter: '读取章节',
+    list_files: '查看文件',
+    read_file: '读取文件',
+    workspace_status: '检查设定',
+    recall: '回忆设定',
+    list_skills: '查看技能',
+    read_skill: '读取技能',
+    write_skill: '更新技能',
+    list_roles: '查看角色',
+    read_role: '读取角色',
+    list_tool_defs: '查看工具定义',
+    read_tool_def: '读取工具定义',
+    editor_review: '审稿体检',
+    story_pre_write: '写前检查',
+    story_post_check: '写后体检',
+    update_story_tracking: '更新追踪',
+    search_book: '全书检索',
+    consistency_check: '一致性检查',
+    web_search: '联网搜索',
     plot_outline: '生成分章大纲',
+    propose_edit: '提交改稿',
+    add_chapter: '新增章节',
+    delete_chapter: '删除章节',
+    batch_replace: '批量替换',
+    write_file: '改写文件',
+    create_file: '新建文件',
+    delete_file: '删除文件',
     save_inspiration: '保存灵感',
     kb_overview: '查看知识库',
   };
@@ -585,10 +1128,50 @@
   function loadMessages() {
     state.messages[state.mode] = store.get(msgKey(), []);
     renderMessages();
+    hydrateMessagesFromServer();
   }
 
   function saveMessages() {
     store.set(msgKey(), state.messages[state.mode]);
+  }
+
+  function historyQuery() {
+    const params = new URLSearchParams({
+      session_id: state.session,
+      novel_id: state.current ? state.current.id : '',
+      mode: state.mode,
+    });
+    return params.toString();
+  }
+
+  async function hydrateMessagesFromServer() {
+    if (!state.current) return;
+    const novelId = state.current.id;
+    const mode = state.mode;
+    let rows;
+    try {
+      rows = await api(`/api/history?${historyQuery()}&limit=80`);
+    } catch { return; }
+    if (!state.current || state.current.id !== novelId || state.mode !== mode) return;
+    const serverMsgs = (rows || []).map((m) => ({ role: m.role, content: m.content }));
+    if (!serverMsgs.length) return;
+    const local = state.messages[mode] || [];
+    if (!local.length) {
+      state.messages[mode] = serverMsgs;
+      saveMessages();
+      renderMessages();
+      return;
+    }
+    if (serverMsgs.length > local.length) {
+      const tail = serverMsgs.slice(serverMsgs.length - local.length);
+      const same = tail.every((m, i) =>
+        m.role === local[i].role && m.content === local[i].content);
+      state.messages[mode] = same
+        ? serverMsgs.slice(0, serverMsgs.length - local.length).concat(local)
+        : serverMsgs;
+      saveMessages();
+      renderMessages();
+    }
   }
 
   function renderChatEmpty() {
@@ -596,8 +1179,8 @@
     $('#chat-empty').style.display = empty ? '' : 'none';
     const isDeep = state.mode === 'deep';
     $('#chat-empty-desc').textContent = isDeep
-      ? '深度模式已连接网文知识库。要参考桥段、找同类结构，直接问。'
-      : '快速模式聚焦写作本身，不调用知识库。切到深度可以检索参考桥段。';
+      ? '深度模式已连接网文知识库。要参考桥段、找同类结构，直接问；选中正文说「润色这段」，改动会以逐段差异提交到编辑器。'
+      : '快速模式聚焦写作本身，不调用知识库。选中正文说「润色这段」，改动会以逐段差异提交到编辑器。';
   }
 
   function renderMessages() {
@@ -618,9 +1201,565 @@
 
   function refsRow(msg) {
     if (!msg.refs || !msg.refs.length) return '';
-    return '<div class="refs">' + msg.refs.map((r) =>
-      `<button class="ref-chip" data-beat="${r.id}" title="查看爽点卡">${escapeHtml(r.type_name || '')} · ${escapeHtml(truncate(r.title || '', 22))}</button>`
-    ).join('') + '</div>';
+    return '<div class="refs">' + msg.refs.map((r) => {
+      const label = r.kind && r.kind !== 'trope' ? (r.kind_name || r.kind) : (r.type_name || '');
+      return `<button class="ref-chip" data-beat="${r.id}" title="查看卡片">${escapeHtml(label)} · ${escapeHtml(truncate(r.title || '', 22))}</button>`;
+    }).join('') + '</div>';
+  }
+
+  // ---------------------------------------------------------------- edit proposals
+
+  function hunkLabel(h) {
+    const opLabel = { replace: '改写', delete: '删除', insert: '新增' }[h.op] || '改动';
+    if (!h.old_count) {
+      return h.old_start === 0 ? `${opLabel} · 开头` : `${opLabel} · 第 ${h.old_start} 段后`;
+    }
+    return `${opLabel} · 第 ${h.old_start + 1} 段`;
+  }
+
+  function hunkHtml(h) {
+    const state = h.state || 'pending';
+    const oldBlock = h.old_count
+      ? `<div class="hunk-line hunk-old">${escapeHtml(h.old.join('\n'))}</div>` : '';
+    const newBlock = h.new.length
+      ? `<div class="hunk-line hunk-new">${escapeHtml(h.new.join('\n'))}</div>` : '';
+    const chip = state === 'accepted'
+      ? '<span class="hunk-state ok">已接受</span>'
+      : state === 'rejected'
+        ? '<span class="hunk-state no">已忽略</span>'
+        : '';
+    const buttons = state === 'pending'
+      ? '<button class="hunk-btn accept" data-hunk-act="accept">接受</button>' +
+        '<button class="hunk-btn reject" data-hunk-act="reject">忽略</button>'
+      : '<button class="hunk-btn" data-hunk-act="reset">撤销</button>';
+    return `<div class="hunk ${state}" data-hunk="${h.id}">
+      <div class="hunk-head">
+        <span class="hunk-label">${hunkLabel(h)}</span>${chip}
+        <span class="hunk-btns">${buttons}</span>
+      </div>
+      <div class="hunk-body">${oldBlock}${newBlock}</div>
+    </div>`;
+  }
+
+  function editSummary(edit) {
+    const op = edit.op || 'edit';
+    if (op !== 'edit') {
+      const st = edit.state || 'pending';
+      if (op === 'create') {
+        return st === 'accepted' ? '已创建' : st === 'rejected' ? '已忽略' : '新建文件待确认';
+      }
+      if (op === 'delete') {
+        return st === 'accepted' ? '已删除' : st === 'rejected' ? '已忽略' : '删除文件待确认';
+      }
+      return st === 'accepted' ? '已批量替换'
+        : st === 'rejected' ? '已忽略'
+          : `${(edit.files || []).length} 个文件待确认`;
+    }
+    const total = edit.hunks.length;
+    const accepted = edit.hunks.filter((h) => h.state === 'accepted').length;
+    if (accepted === total) return '已全部接受，改动已写入正文';
+    if (accepted === 0) return `共 ${total} 段改动，尚未接受`;
+    return `已接受 ${accepted}/${total} 段`;
+  }
+
+  function editTargetLabel(edit) {
+    if (edit.path) return edit.path;
+    if (edit.target === 'chapter') {
+      const n = Number.isInteger(edit.chapter_index) ? edit.chapter_index + 1 : '?';
+      return `第 ${n} 章`;
+    }
+    return edit.target === 'selection' ? '选中内容' : '全文';
+  }
+
+  function opCard(edit) {
+    const op = edit.op;
+    const st = edit.state || 'pending';
+    const title = op === 'create' ? '新建文件' : op === 'delete' ? '删除文件' : '批量替换';
+    let body = '';
+    if (op === 'create') {
+      body = `<div class="ec-op">新建 <code>${escapeHtml(edit.path)}</code>` +
+        `${edit.new_text ? ` · ${wordCount(edit.new_text)} 字` : ''}</div>`;
+    } else if (op === 'delete') {
+      body = `<div class="ec-op">删除 <code>${escapeHtml(edit.path)}</code>` +
+        ` · ${wordCount(edit.old_text)} 字</div>`;
+    } else {
+      body = `<div class="ec-op">${(edit.files || []).map((f) =>
+        `<div class="ec-op-row">${escapeHtml(f.path)} · ${f.count} 处</div>`).join('')}</div>`;
+    }
+    const actions = st === 'pending'
+      ? '<button class="ec-btn" data-edit-act="accept">接受</button>' +
+        '<button class="ec-btn ghost" data-edit-act="reject">忽略</button>'
+      : `<span class="hunk-state ${st === 'accepted' ? 'ok' : 'no'}">` +
+        `${st === 'accepted' ? '已接受' : '已忽略'}</span>`;
+    return `<div class="edit-card" data-edit="${edit.id}">
+      <div class="ec-head">
+        <span class="ec-icon">✎</span>
+        <span class="ec-title">${title}</span>
+        <span class="ec-count">${escapeHtml(editSummary(edit))}</span>
+        <span class="ec-actions">${actions}</span>
+      </div>
+      ${edit.note ? `<div class="ec-note">${escapeHtml(edit.note)}</div>` : ''}
+      ${body}
+    </div>`;
+  }
+
+  function editCard(edit) {
+    if ((edit.op || 'edit') !== 'edit') return opCard(edit);
+    const targetLabel = editTargetLabel(edit);
+    return `<div class="edit-card" data-edit="${edit.id}">
+      <div class="ec-head">
+        <span class="ec-icon">✎</span>
+        <span class="ec-title">建议改动</span>
+        <span class="ec-target">${escapeHtml(targetLabel)}</span>
+        <span class="ec-count" data-ec-count>${escapeHtml(editSummary(edit))}</span>
+        <span class="ec-actions">
+          <button class="ec-btn" data-edit-act="accept-all">全部接受</button>
+          <button class="ec-btn ghost" data-edit-act="reject-all">全部放弃</button>
+        </span>
+      </div>
+      ${edit.note ? `<div class="ec-note">${escapeHtml(edit.note)}</div>` : ''}
+      <div class="ec-hunks">${edit.hunks.map(hunkHtml).join('')}</div>
+    </div>`;
+  }
+
+  function editsRow(msg) {
+    if (!msg.edits || !msg.edits.length) return '';
+    return msg.edits.map(editCard).join('');
+  }
+
+  function reconstructEdit(edit) {
+    const oldLines = edit.old_text.split('\n');
+    const out = [];
+    let cursor = 0;
+    for (const h of edit.hunks) {
+      while (cursor < h.old_start) out.push(oldLines[cursor++]);
+      if (h.state === 'accepted') out.push(...h.new);
+      else out.push(...oldLines.slice(h.old_start, h.old_start + h.old_count));
+      cursor = h.old_start + h.old_count;
+    }
+    while (cursor < oldLines.length) out.push(oldLines[cursor++]);
+    return out.join('\n');
+  }
+
+  async function applyTextEdit(edit) {
+    const path = edit.path || '';
+    const openPath = state.currentFile ? state.currentFile.path : '';
+
+    if (path && path !== openPath) {
+      let current;
+      try {
+        current = await api(
+          `/api/novels/${state.current.id}/file?path=${encodeURIComponent(path)}`,
+        );
+      } catch (err) { toast(err.message, 'error'); return false; }
+      const full = edit.file_text != null ? edit.file_text : edit.old_text;
+      const expected = edit.current_text != null ? edit.current_text : full;
+      if (current.content !== expected) {
+        toast('文件已被修改，改动基于旧版本，请重新生成', 'error');
+        return false;
+      }
+      const segment = reconstructEdit(edit);
+      let next;
+      if (edit.old_text === full) {
+        next = segment;
+      } else {
+        const start = Number.isInteger(edit.range_start) ? edit.range_start : 0;
+        const end = Number.isInteger(edit.range_end) ? edit.range_end : full.length;
+        next = full.slice(0, start) + segment + full.slice(end);
+      }
+      try {
+        const res = await api(`/api/novels/${state.current.id}/file`, jsonReq('PUT', {
+          path, content: next, base: full,
+        }));
+        edit.current_text = next;
+        state.current.word_count = res.total_word_count;
+        if (state.currentFile) await refreshFileTree();
+        toast(`已写入 ${path}`);
+        return true;
+      } catch (err) { toast(err.message, 'error'); return false; }
+    }
+
+    const text = reconstructEdit(edit);
+    const base = edit.current_text != null ? edit.current_text : edit.old_text;
+    let start = -1;
+    let anchorLen = base.length;
+
+    if (Number.isInteger(edit.current_start) && Number.isInteger(edit.current_end)
+        && editor.value.slice(edit.current_start, edit.current_end) === base) {
+      start = edit.current_start;
+    } else if (Number.isInteger(edit.range_start) && Number.isInteger(edit.range_end)
+        && editor.value.slice(edit.range_start, edit.range_end) === base) {
+      start = edit.range_start;
+    } else {
+      start = editor.value.indexOf(base);
+      if (start === -1) {
+        start = editor.value.indexOf(edit.old_text);
+        anchorLen = edit.old_text.length;
+      }
+    }
+    if (start === -1) {
+      toast('找不到原文位置，正文可能已被改动，请重新生成建议', 'error');
+      return false;
+    }
+
+    editor.value = editor.value.slice(0, start) + text + editor.value.slice(start + anchorLen);
+    edit.current_text = text;
+    edit.current_start = start;
+    edit.current_end = start + text.length;
+    editor.dispatchEvent(new Event('input'));
+    autoGrow(editor, { shrink: false });
+    return true;
+  }
+
+  async function applyCreate(edit) {
+    try {
+      const res = await api(`/api/novels/${state.current.id}/files`, jsonReq('POST', {
+        path: edit.path,
+        content: edit.new_text || '',
+      }));
+      state.current.word_count = res.total_word_count;
+      await refreshFileTree();
+      toast(`已新建 ${edit.path}`);
+      return true;
+    } catch (err) { toast(err.message, 'error'); return false; }
+  }
+
+  async function applyDelete(edit) {
+    const wasOpen = state.currentFile && state.currentFile.path === edit.path;
+    try {
+      const res = await api(
+        `/api/novels/${state.current.id}/file?path=${encodeURIComponent(edit.path)}`,
+        { method: 'DELETE' },
+      );
+      state.current.word_count = res.total_word_count;
+      await refreshFileTree();
+      if (wasOpen) {
+        state.currentFile = null;
+        editor.value = '';
+        updateWordCount();
+        renderHero();
+        const next = (state.files['章节'] || [])[0] || (state.files['构思'] || [])[0];
+        if (next) await openFile(next.path, { force: true });
+      }
+      toast(`已删除 ${edit.path}`);
+      return true;
+    } catch (err) { toast(err.message, 'error'); return false; }
+  }
+
+  async function applyBatch(edit) {
+    let applied = 0;
+    for (const change of edit.files || []) {
+      try {
+        const res = await api(`/api/novels/${state.current.id}/file`, jsonReq('PUT', {
+          path: change.path,
+          content: change.new_text,
+          base: change.old_text,
+        }));
+        state.current.word_count = res.total_word_count;
+        applied += 1;
+      } catch (err) {
+        toast(`${change.path} 写入失败：${err.message}`, 'error');
+      }
+    }
+    await refreshFileTree();
+    if (state.currentFile) {
+      const exists = (state.files[state.currentFile.folder] || [])
+        .some((f) => f.path === state.currentFile.path);
+      if (exists) {
+        if (applied) await openFile(state.currentFile.path, { force: true });
+      } else {
+        state.currentFile = null;
+        editor.value = '';
+        updateWordCount();
+      }
+    }
+    if (applied) toast(`已替换 ${applied} 个文件`);
+    return applied > 0;
+  }
+
+  async function applyEdit(edit) {
+    if (!state.current || state.current.kind !== 'draft') {
+      toast('改稿只能应用到「我的作品」，参考作品不可编辑', 'error');
+      return false;
+    }
+    const op = edit.op || 'edit';
+    if (op === 'create') return applyCreate(edit);
+    if (op === 'delete') return applyDelete(edit);
+    if (op === 'batch') return applyBatch(edit);
+    return applyTextEdit(edit);
+  }
+
+  function findEdit(editId) {
+    for (const mode of ['fast', 'deep']) {
+      for (const msg of state.messages[mode] || []) {
+        const edit = (msg.edits || []).find((e) => e.id === editId);
+        if (edit) return edit;
+      }
+    }
+    return null;
+  }
+
+  function rerenderEditCard(edit) {
+    const card = messagesBox.querySelector(`.edit-card[data-edit="${edit.id}"]`);
+    if (!card) return;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = editCard(edit);
+    card.replaceWith(tmp.firstElementChild);
+  }
+
+  async function ensureEditCheckpoint(edit) {
+    if (edit.checkpointed) return;
+    edit.checkpointed = true;
+    if (!state.current || state.current.kind !== 'draft') return;
+    try {
+      await flushSave();
+      await api(`/api/novels/${state.current.id}/checkpoints`, jsonReq('POST', {
+        label: `改稿前 · ${truncate(edit.note || editTargetLabel(edit), 40)}`,
+        source: 'auto',
+      }));
+    } catch { /* snapshot is best-effort */ }
+  }
+
+  async function applyEditDecision(edit, mutate) {
+    const op = edit.op || 'edit';
+    const before = op === 'edit'
+      ? edit.hunks.map((h) => h.state || 'pending')
+      : (edit.state || 'pending');
+    mutate();
+    const willChange = op === 'edit'
+      ? edit.hunks.some((h) => h.state === 'accepted')
+      : edit.state === 'accepted';
+    if (willChange) await ensureEditCheckpoint(edit);
+    if (!(await applyEdit(edit))) {
+      if (op === 'edit') edit.hunks.forEach((h, i) => { h.state = before[i]; });
+      else edit.state = before;
+      return false;
+    }
+    rerenderEditCard(edit);
+    if (state.reviewEditId === edit.id) renderReview();
+    saveMessages();
+    if (op === 'edit' && String(edit.path || '').startsWith('章节/')
+        && edit.hunks.length && edit.hunks.every((h) => h.state)
+        && edit.hunks.some((h) => h.state === 'accepted')) {
+      toast('已写入正文。点「工具 → 同步记忆」可以更新设定。');
+    }
+    return true;
+  }
+
+  function handleEditClick(btn) {
+    const holder = btn.closest('[data-edit]');
+    if (!holder) return;
+    const edit = findEdit(holder.dataset.edit);
+    if (!edit) return;
+
+    const act = btn.dataset.editAct;
+    const op = edit.op || 'edit';
+    if (act === 'accept-all' || act === 'accept') {
+      applyEditDecision(edit, () => {
+        if (op === 'edit') edit.hunks.forEach((h) => { h.state = 'accepted'; });
+        else edit.state = 'accepted';
+      });
+      return;
+    }
+    if (act === 'reject-all' || act === 'reject') {
+      applyEditDecision(edit, () => {
+        if (op === 'edit') edit.hunks.forEach((h) => { h.state = 'rejected'; });
+        else edit.state = 'rejected';
+      });
+      return;
+    }
+    if (op !== 'edit') return;
+
+    const hunkEl = btn.closest('[data-hunk]');
+    if (!hunkEl) return;
+    const hunk = edit.hunks.find((h) => h.id === hunkEl.dataset.hunk);
+    if (!hunk) return;
+    applyEditDecision(edit, () => {
+      if (btn.dataset.hunkAct === 'accept') hunk.state = 'accepted';
+      else if (btn.dataset.hunkAct === 'reject') hunk.state = 'rejected';
+      else hunk.state = 'pending';
+    });
+  }
+
+  // ---------------------------------------------------------------- review in manuscript
+
+  function currentReviewEdit() {
+    return state.reviewEditId ? findEdit(state.reviewEditId) : null;
+  }
+
+  function openReview(edit) {
+    if (!state.current || state.current.kind !== 'draft') return;
+    state.reviewEditId = edit.id;
+    $('#editor-view').hidden = true;
+    $('#kb-view').hidden = true;
+    $('#review-view').hidden = false;
+    renderReview();
+    $('#workspace-body').scrollTop = 0;
+  }
+
+  function closeReview() {
+    state.reviewEditId = null;
+    const view = $('#review-view');
+    if (view) view.hidden = true;
+    if (state.current && state.current.kind === 'draft') {
+      $('#editor-view').hidden = false;
+    }
+  }
+
+  function sliceBefore(doc, start, n) {
+    let from = Math.max(0, start - n);
+    if (from > 0) {
+      const nl = doc.indexOf('\n', from);
+      if (nl !== -1 && nl < start) from = nl + 1;
+    }
+    return doc.slice(from, start);
+  }
+
+  function sliceAfter(doc, end, n) {
+    let to = Math.min(doc.length, end + n);
+    if (to < doc.length) {
+      const nl = doc.lastIndexOf('\n', to);
+      if (nl > end) to = nl;
+    }
+    return doc.slice(end, to);
+  }
+
+  function plainBlocks(text, cls) {
+    if (text === '') return '';
+    return text.split('\n').map((p) =>
+      `<p class="${cls}">${p.trim() ? escapeHtml(p) : '&nbsp;'}</p>`).join('');
+  }
+
+  function reviewHunk(edit, h) {
+    const st = h.state || 'pending';
+    if (st === 'accepted') {
+      return `<div class="rv-hunk plain" data-hunk="${h.id}" data-edit="${edit.id}">` +
+        plainBlocks(h.new.join('\n'), 'rv-p') + '</div>';
+    }
+    if (st === 'rejected') {
+      return `<div class="rv-hunk plain" data-hunk="${h.id}" data-edit="${edit.id}">` +
+        plainBlocks(h.old.join('\n'), 'rv-p') + '</div>';
+    }
+    const oldHtml = h.old_count
+      ? h.old.map((p) => `<p class="rv-p rv-del">${p.trim() ? escapeHtml(p) : '&nbsp;'}</p>`).join('')
+      : '';
+    const newHtml = h.new
+      .map((p) => `<p class="rv-p rv-ins">${p.trim() ? escapeHtml(p) : '&nbsp;'}</p>`).join('');
+    return `<div class="rv-hunk pending" data-hunk="${h.id}" data-edit="${edit.id}">
+      <div class="rv-bar">
+        <span class="rv-label">${hunkLabel(h)}</span>
+        <span class="rv-btns">
+          <button class="hunk-btn accept" data-hunk-act="accept">接受</button>
+          <button class="hunk-btn reject" data-hunk-act="reject">拒绝</button>
+        </span>
+      </div>
+      <div class="rv-body">${oldHtml}${newHtml}</div>
+    </div>`;
+  }
+
+  function targetBlocks(edit) {
+    const lines = edit.old_text.split('\n');
+    const out = [];
+    let cursor = 0;
+    for (const h of edit.hunks) {
+      if (h.old_start > cursor) {
+        out.push(plainBlocks(lines.slice(cursor, h.old_start).join('\n'), 'rv-p'));
+      }
+      out.push(reviewHunk(edit, h));
+      cursor = h.old_start + h.old_count;
+    }
+    if (cursor < lines.length) {
+      out.push(plainBlocks(lines.slice(cursor).join('\n'), 'rv-p'));
+    }
+    return out.join('');
+  }
+
+  function renderOpReview(edit) {
+    const op = edit.op;
+    if (op === 'create') {
+      return `<div class="rv-op">
+        <div class="rv-op-head">${escapeHtml(edit.path)}` +
+        `${edit.new_text ? ` · ${wordCount(edit.new_text)} 字` : ''}</div>
+        <pre class="rv-file">${escapeHtml(edit.new_text || '')}</pre>
+      </div>`;
+    }
+    if (op === 'delete') {
+      return `<div class="rv-op">
+        <div class="rv-op-head">${escapeHtml(edit.path)}</div>
+        <pre class="rv-file rv-strike">${escapeHtml(edit.old_text || '')}</pre>
+      </div>`;
+    }
+    return `<div class="rv-op">${(edit.files || []).map((f) =>
+      `<div class="rv-op-row"><span>${escapeHtml(f.path)}</span><span>${f.count} 处</span></div>`)
+      .join('')}</div>`;
+  }
+
+  function renderReview() {
+    const edit = currentReviewEdit();
+    if (!edit) { closeReview(); return; }
+
+    const op = edit.op || 'edit';
+    const acceptBtn = $('#review-accept-all');
+    const rejectBtn = $('#review-reject-all');
+    if (acceptBtn) {
+      acceptBtn.textContent = op === 'edit' ? '全部接受'
+        : op === 'create' ? '接受创建'
+          : op === 'delete' ? '接受删除' : '接受替换';
+    }
+    if (rejectBtn) rejectBtn.textContent = op === 'edit' ? '全部放弃' : '忽略';
+
+    $('#review-scope').textContent = editTargetLabel(edit);
+    $('#review-count').textContent = editSummary(edit);
+    const note = $('#review-note');
+    note.hidden = !edit.note;
+    note.textContent = edit.note || '';
+
+    if (op !== 'edit') {
+      $('#review-paper').innerHTML = renderOpReview(edit);
+      return;
+    }
+
+    const doc = editor.value;
+    let start = Number.isInteger(edit.range_start) ? edit.range_start : 0;
+    let end = Number.isInteger(edit.range_end) ? edit.range_end : edit.old_text.length;
+    if (Number.isInteger(edit.current_start) && Number.isInteger(edit.current_end)) {
+      start = edit.current_start;
+      end = edit.current_end;
+    }
+
+    const openPath = state.currentFile ? state.currentFile.path : '';
+    const sameFile = !edit.path || edit.path === openPath;
+
+    let head = '';
+    let tail = '';
+    if (sameFile && edit.target !== 'draft') {
+      const before = sliceBefore(doc, start, 600);
+      const after = sliceAfter(doc, end, 600);
+      if (before) {
+        head = `<div class="rv-context"><span class="rv-ellipsis">···</span>${plainBlocks(before, 'rv-p')}</div>`;
+      }
+      if (after) {
+        tail = `<div class="rv-context">${plainBlocks(after, 'rv-p')}<span class="rv-ellipsis">···</span></div>`;
+      }
+    }
+
+    $('#review-paper').innerHTML =
+      head + `<div class="rv-target">${targetBlocks(edit)}</div>` + tail;
+  }
+
+  function reviewAll(act) {
+    const edit = currentReviewEdit();
+    if (!edit) return;
+    const op = edit.op || 'edit';
+    applyEditDecision(edit, () => {
+      if (op === 'edit') {
+        edit.hunks.forEach((h) => {
+          h.state = act === 'accept-all' ? 'accepted' : 'rejected';
+        });
+      } else {
+        edit.state = act === 'accept-all' ? 'accepted' : 'rejected';
+      }
+    });
   }
 
   function messageNode(msg, streaming = false) {
@@ -635,6 +1774,7 @@
       <div class="tool-slot"></div>
       <div class="md ${streaming ? 'stream-caret' : ''}">${renderMarkdown(msg.content)}</div>
       ${msg.error ? `<div class="msg-error">${escapeHtml(msg.error)}</div>` : ''}
+      <div class="edit-slot">${editsRow(msg)}</div>
       <div class="ref-slot">${refsRow(msg)}</div>
     </div>`;
     wrap.querySelector('.tool-slot').innerHTML = toolRow(msg);
@@ -644,6 +1784,7 @@
   function refreshAssistantNode(node, msg, streaming) {
     node.querySelector('.tool-slot').innerHTML = toolRow(msg);
     node.querySelector('.ref-slot').innerHTML = refsRow(msg);
+    node.querySelector('.edit-slot').innerHTML = editsRow(msg);
     const md = node.querySelector('.md');
     md.innerHTML = renderMarkdown(msg.content);
     md.classList.toggle('stream-caret', !!streaming);
@@ -655,10 +1796,10 @@
   }
 
   messagesBox.addEventListener('click', (e) => {
+    const editBtn = e.target.closest('[data-hunk-act], [data-edit-act]');
+    if (editBtn) { handleEditClick(editBtn); return; }
     const chip = e.target.closest('[data-beat]');
     if (chip) openBeatModal(chip.dataset.beat);
-    const sug = e.target.closest('.suggestions button');
-    if (sug) { /* handled separately */ }
   });
 
   function scrollChatToBottom(force = false) {
@@ -677,10 +1818,35 @@
     chatInput.style.height = Math.min(chatInput.scrollHeight, 132) + 'px';
   }
 
-  chatInput.addEventListener('input', autoGrowChat);
+  chatInput.addEventListener('input', () => {
+    autoGrowChat();
+    maybeShowMentions();
+  });
 
   chatInput.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
+    const panel = $('#mention-panel');
+    if (panel && !panel.hidden) {
+      const items = [...panel.querySelectorAll('[data-mention-type]')];
+      if (e.key === 'Escape') {
+        panel.hidden = true;
+        e.preventDefault();
+        return;
+      }
+      if (items.length && (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        if (e.key === 'Enter') {
+          items[state.mentionIdx || 0].dispatchEvent(
+            new MouseEvent('mousedown', { bubbles: true }),
+          );
+          return;
+        }
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        state.mentionIdx = ((state.mentionIdx || 0) + step + items.length) % items.length;
+        items.forEach((el, i) => el.classList.toggle('active', i === state.mentionIdx));
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendChat();
@@ -695,6 +1861,253 @@
     chatInput.value = btn.dataset.prompt || btn.textContent;
     autoGrowChat();
     sendChat();
+  });
+
+  // ---------------------------------------------------------------- chapter context
+
+  async function refreshChapters() {
+    state.chapterCache = [];
+    if (!state.current || state.current.kind !== 'draft') {
+      renderCtxChips();
+      return;
+    }
+    state.chapterCache = (state.files?.['章节'] || []).map((f, index) => ({
+      index,
+      title: f.title,
+      word_count: f.word_count || 0,
+      path: f.path,
+    }));
+    state.contextChapters = state.contextChapters.filter(
+      (i) => i >= 0 && i < state.chapterCache.length);
+    renderCtxChips();
+  }
+
+  function renderCtxChips() {
+    const box = $('#ctx-chips');
+    if (!box) return;
+    const picked = state.contextChapters
+      .map((i) => state.chapterCache[i]).filter(Boolean);
+    box.innerHTML = picked.map((ch) =>
+      `<span class="ctx-chip">${escapeHtml(truncate(ch.title, 14))}` +
+      `<button data-ctx-remove="${ch.index}" title="移出上下文">×</button></span>`).join('');
+    $('#ctx-toggle').classList.toggle('has', picked.length > 0);
+  }
+
+  function renderCtxList() {
+    const list = $('#ctx-list');
+    if (!state.chapterCache.length) {
+      list.innerHTML = '<div class="ctx-empty">这本书还没有章节。先写正文，或让我新增一章后再选。</div>';
+      return;
+    }
+    list.innerHTML = state.chapterCache.map((ch) => {
+      const on = state.contextChapters.includes(ch.index);
+      return `<label class="ctx-item ${on ? 'on' : ''}">
+        <input type="checkbox" data-chapter="${ch.index}" ${on ? 'checked' : ''} />
+        <span class="ci-title">${escapeHtml(ch.title)}</span>
+        <span class="ci-meta">${ch.word_count} 字</span>
+      </label>`;
+    }).join('');
+  }
+
+  $('#ctx-toggle').addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const panel = $('#ctx-panel');
+    if (!panel.hidden) { panel.hidden = true; return; }
+    if (!state.current || state.current.kind !== 'draft') {
+      toast('选择或新建一部作品后再加入上下文', 'error');
+      return;
+    }
+    await flushSave();
+    await refreshChapters();
+    renderCtxList();
+    panel.hidden = false;
+  });
+
+  $('#ctx-done').addEventListener('click', () => { $('#ctx-panel').hidden = true; });
+
+  $('#ctx-clear').addEventListener('click', () => {
+    state.contextChapters = [];
+    renderCtxList();
+    renderCtxChips();
+  });
+
+  $('#ctx-refresh').addEventListener('click', async () => {
+    await flushSave();
+    await refreshChapters();
+    renderCtxList();
+  });
+
+  $('#ctx-list').addEventListener('change', (e) => {
+    const input = e.target.closest('[data-chapter]');
+    if (!input) return;
+    const idx = Number(input.dataset.chapter);
+    if (input.checked) {
+      if (state.contextChapters.length >= 3) {
+        input.checked = false;
+        toast('最多同时加入 3 章上下文', 'error');
+        return;
+      }
+      if (!state.contextChapters.includes(idx)) state.contextChapters.push(idx);
+    } else {
+      state.contextChapters = state.contextChapters.filter((i) => i !== idx);
+    }
+    renderCtxList();
+    renderCtxChips();
+  });
+
+  $('#ctx-chips').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-ctx-remove]');
+    if (!btn) return;
+    state.contextChapters = state.contextChapters.filter(
+      (i) => i !== Number(btn.dataset.ctxRemove));
+    renderCtxChips();
+    if (!$('#ctx-panel').hidden) renderCtxList();
+  });
+
+  document.addEventListener('click', (e) => {
+    const panel = $('#ctx-panel');
+    if (panel && !panel.hidden) {
+      if (!e.target.closest('#ctx-panel') && !e.target.closest('#ctx-toggle')) {
+        panel.hidden = true;
+      }
+    }
+    const mention = $('#mention-panel');
+    if (mention && !mention.hidden
+        && !e.target.closest('#mention-panel') && !e.target.closest('#chat-input')) {
+      mention.hidden = true;
+    }
+    const menu = $('#tools-menu');
+    if (menu && !menu.hidden && !e.target.closest('.tools-wrap')) {
+      menu.hidden = true;
+    }
+  });
+
+  // ---------------------------------------------------------------- @ mentions
+
+  function mentionKey(m) {
+    return m.type === 'chapter' ? `chapter:${m.index}` : `beat:${m.id}`;
+  }
+
+  function renderMentionChips() {
+    const box = $('#mention-chips');
+    if (!box) return;
+    box.innerHTML = state.mentions.map((m) => {
+      const label = m.type === 'chapter' ? m.title : `卡片·${m.title}`;
+      return `<span class="ctx-chip mention">@${escapeHtml(truncate(label, 14))}` +
+        `<button data-mention-remove="${mentionKey(m)}" title="移出上下文">×</button></span>`;
+    }).join('');
+  }
+
+  function currentMentionQuery() {
+    const pos = chatInput.selectionStart;
+    if (pos == null) return null;
+    const before = chatInput.value.slice(0, pos);
+    const m = before.match(/(^|[\s（(])@([^\s@]{0,20})$/);
+    if (!m) return null;
+    const query = m[2];
+    return { query, start: pos - query.length - 1, end: pos };
+  }
+
+  function renderMentionPanel(query) {
+    const chapterBox = $('#mention-chapters');
+    const beatBox = $('#mention-beats');
+    const empty = $('#mention-empty');
+    if (!chapterBox || !beatBox) return;
+
+    const chapters = state.chapterCache
+      .filter((c) => !query || c.title.includes(query))
+      .slice(0, 5);
+    chapterBox.innerHTML = chapters.map((c) =>
+      `<button class="mention-item" data-mention-type="chapter" data-index="${c.index}" data-title="${escapeHtml(c.title)}">
+        <span class="mi-title">${escapeHtml(c.title)}</span>
+        <span class="mi-meta">章节 · ${c.word_count} 字</span>
+      </button>`).join('');
+
+    const beats = (state.mentionBeats || []).slice(0, 5);
+    beatBox.innerHTML = beats.map((b) =>
+      `<button class="mention-item" data-mention-type="beat" data-id="${b.id}" data-title="${escapeHtml(b.title)}">
+        <span class="mi-title">${escapeHtml(b.title)}</span>
+        <span class="mi-meta">${escapeHtml(b.kind_name || '卡片')}</span>
+      </button>`).join('');
+
+    if (empty) empty.hidden = !!(chapterBox.innerHTML || beatBox.innerHTML);
+  }
+
+  const fetchMentionBeats = debounce(async (query) => {
+    if (!query) {
+      state.mentionBeats = [];
+      renderMentionPanel(query);
+      return;
+    }
+    try {
+      const res = await api(`/api/beats?limit=5&precision=2&kind=&q=${encodeURIComponent(query)}`);
+      state.mentionBeats = res.results || [];
+    } catch {
+      state.mentionBeats = [];
+    }
+    renderMentionPanel(query);
+  }, 200);
+
+  function maybeShowMentions() {
+    const panel = $('#mention-panel');
+    if (!panel) return;
+    const q = currentMentionQuery();
+    if (!q) { panel.hidden = true; return; }
+    panel.hidden = false;
+    state.mentionIdx = 0;
+    if (!state.chapterCache.length && state.current && state.current.kind === 'draft') {
+      refreshChapters().then(() => renderMentionPanel(q.query));
+    }
+    renderMentionPanel(q.query);
+    fetchMentionBeats(q.query);
+  }
+
+  function insertMention(item) {
+    const q = currentMentionQuery();
+    if (!q) return;
+    const token = `@${item.title} `;
+    chatInput.value = chatInput.value.slice(0, q.start) + token + chatInput.value.slice(q.end);
+    const caret = q.start + token.length;
+    chatInput.setSelectionRange(caret, caret);
+    if (!state.mentions.some((m) => mentionKey(m) === mentionKey(item))) {
+      state.mentions.push(item);
+    }
+    renderMentionChips();
+    $('#mention-panel').hidden = true;
+    chatInput.focus();
+    autoGrowChat();
+  }
+
+  $('#mention-panel').addEventListener('mousedown', (e) => {
+    const btn = e.target.closest('[data-mention-type]');
+    if (!btn) return;
+    e.preventDefault();
+    const type = btn.dataset.mentionType;
+    insertMention({
+      type,
+      index: type === 'chapter' ? Number(btn.dataset.index) : undefined,
+      id: type === 'beat' ? btn.dataset.id : undefined,
+      title: btn.dataset.title || btn.textContent.trim(),
+    });
+  });
+
+  $('#mention-chips').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-mention-remove]');
+    if (!btn) return;
+    const key = btn.dataset.mentionRemove;
+    state.mentions = state.mentions.filter((m) => mentionKey(m) !== key);
+    renderMentionChips();
+  });
+
+  // ---------------------------------------------------------------- review wiring
+
+  $('#review-accept-all').addEventListener('click', () => reviewAll('accept-all'));
+  $('#review-reject-all').addEventListener('click', () => reviewAll('reject-all'));
+  $('#review-close').addEventListener('click', closeReview);
+
+  $('#review-view').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-hunk-act]');
+    if (btn) handleEditClick(btn);
   });
 
   function switchMode(mode) {
@@ -712,11 +2125,18 @@
     btn.addEventListener('click', () => switchMode(btn.dataset.mode));
   });
 
-  $('#chat-clear').addEventListener('click', () => {
+  $('#chat-clear').addEventListener('click', async () => {
     if (state.streaming) return;
     state.messages[state.mode] = [];
     saveMessages();
     renderMessages();
+    if (state.current) {
+      try {
+        await api(`/api/history?${historyQuery()}`, { method: 'DELETE' });
+      } catch (err) {
+        toast(`清空服务端会话历史失败：${err.message}`, 'error');
+      }
+    }
     toast('已清空当前对话');
   });
 
@@ -744,15 +2164,19 @@
     const text = chatInput.value.trim();
     if (!text || state.streaming) return;
     if (!state.current) { toast('先选择或新建一部作品', 'error'); return; }
+    await flushSave();
 
     const selection = currentSelection();
+    const selStart = selection ? editor.selectionStart : null;
+    const selEnd = selection ? editor.selectionEnd : null;
     const draft = state.current.kind === 'draft' ? editor.value : '';
+    const mentions = state.mentions.slice();
     const history = state.messages[state.mode].slice(-12).map((m) => ({
       role: m.role, content: m.content,
     }));
 
     const userMsg = { role: 'user', content: text };
-    const assistantMsg = { role: 'assistant', content: '', tools: [], refs: [] };
+    const assistantMsg = { role: 'assistant', content: '', tools: [], refs: [], edits: [] };
     state.messages[state.mode].push(userMsg, assistantMsg);
     messagesBox.appendChild(messageNode(userMsg));
     const node = messageNode(assistantMsg, true);
@@ -763,6 +2187,9 @@
 
     chatInput.value = '';
     autoGrowChat();
+    state.mentions = [];
+    renderMentionChips();
+    $('#mention-panel').hidden = true;
     state.streaming = true;
     $('#send').disabled = true;
 
@@ -783,7 +2210,13 @@
         history,
         novel_id: state.current.id,
         draft,
+        path: state.currentFile ? state.currentFile.path : null,
+        file_text: state.current.kind === 'draft' ? editor.value : null,
         selection,
+        selection_start: selStart,
+        selection_end: selEnd,
+        context_chapters: state.contextChapters.slice(),
+        mentions,
         session_id: state.session,
       }));
       if (!res.ok || !res.body) throw new Error(`对话请求失败 (${res.status})`);
@@ -819,6 +2252,12 @@
             } else if (ev.type === 'refs') {
               assistantMsg.refs = ev.refs || [];
               scheduleRender();
+            } else if (ev.type === 'edit') {
+              if (ev.edit) {
+                assistantMsg.edits.push(ev.edit);
+                scheduleRender();
+                openReview(ev.edit);
+              }
             } else if (ev.type === 'notice') {
               assistantMsg.content += `\n\n> ${ev.text}`;
               scheduleRender();
@@ -839,6 +2278,346 @@
       saveMessages();
       scrollChatToBottom();
     }
+  }
+
+  // ---------------------------------------------------------------- book tools
+
+  function checkpointListHtml(items) {
+    if (!items.length) return '<div class="empty-note">还没有历史版本。改稿前会自动存一版。</div>';
+    return items.map((cp) => {
+      const when = String(cp.created_at || '').replace('T', ' ').slice(0, 16);
+      const src = cp.source === 'auto' ? '自动' : '手动';
+      return `<div class="cp-item">
+        <div class="cp-main">
+          <div class="cp-label">${escapeHtml(cp.label || '未命名版本')}
+            <span class="cp-src ${cp.source === 'auto' ? 'auto' : ''}">${src}</span></div>
+          <div class="cp-meta">${when} · ${cp.word_count || 0} 字</div>
+        </div>
+        <div class="cp-actions">
+          <button class="line-btn" data-cp-restore="${cp.id}">恢复</button>
+          <button class="ghost-btn" data-cp-del="${cp.id}">删除</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  async function openHistory() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    await flushSave();
+    const items = await api(`/api/novels/${state.current.id}/checkpoints`).catch(() => []);
+    openModal(`
+      <div class="modal-head">
+        <div style="flex:1">
+          <h3>版本历史</h3>
+          <p>agent 改稿前会自动存一版；恢复时也会先存一份当前稿。</p>
+        </div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <div class="cp-create">
+          <input id="cp-label" type="text" placeholder="给当前版本起个名字（可选）" />
+          <button class="line-btn" id="cp-save">保存当前版本</button>
+        </div>
+        <div class="cp-list" id="cp-list">${checkpointListHtml(items)}</div>
+      </div>
+      <div class="modal-foot"><button class="ghost-btn" data-close>关闭</button></div>
+    `);
+
+    const root = $('#modal-root');
+    root.querySelector('#cp-save').addEventListener('click', async () => {
+      const label = root.querySelector('#cp-label').value.trim();
+      try {
+        await api(`/api/novels/${state.current.id}/checkpoints`, jsonReq('POST', { label }));
+        await openHistory();
+        toast('已保存当前版本');
+      } catch (err) { toast(err.message, 'error'); }
+    });
+    root.querySelector('#cp-list').addEventListener('click', async (e) => {
+      const restore = e.target.closest('[data-cp-restore]');
+      const del = e.target.closest('[data-cp-del]');
+      if (restore) {
+        try {
+          const res = await api(
+            `/api/novels/${state.current.id}/checkpoints/${restore.dataset.cpRestore}/restore`,
+            { method: 'POST' },
+          );
+          closeModal();
+          if (state.reviewEditId) closeReview();
+          state.currentFile = null;
+          editor.value = '';
+          await loadWorkspace(state.current);
+          refreshNovels();
+          toast('已恢复到该版本，回滚前的稿子已自动存档');
+        } catch (err) { toast(err.message, 'error'); }
+      }
+      if (del) {
+        try {
+          await api(`/api/novels/${state.current.id}/checkpoints/${del.dataset.cpDel}`,
+            { method: 'DELETE' });
+          await openHistory();
+        } catch (err) { toast(err.message, 'error'); }
+      }
+    });
+  }
+
+  const DEFAULT_RULES = `文风：冷峻、短句优先，少用形容词堆砌。
+称谓：主角统一称「林砚」，不写「林砚公子」。
+禁用词：邪魅一笑、嘴角勾起
+世界观：灵气复苏，没有修仙门派。`;
+
+  async function openRules() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    let rules = '';
+    try {
+      rules = (await api(`/api/novels/${state.current.id}/rules`)).rules || '';
+    } catch { /* ignore */ }
+    openModal(`
+      <div class="modal-head">
+        <div style="flex:1">
+          <h3>本书规则</h3>
+          <p>每次对话自动带进上下文；agent 改稿和一致性检查都会遵守。</p>
+        </div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label>规则（纯文本，一行一条）</label>
+          <textarea id="rules-text" class="rules-text">${escapeHtml(rules || DEFAULT_RULES)}</textarea>
+        </div>
+        <div class="rules-tip">写「禁用词：A、B」会被「一致性检查」识别并在正文里标出。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" data-close>取消</button>
+        <button class="primary-btn" id="rules-save">保存</button>
+      </div>
+    `);
+    $('#rules-save').addEventListener('click', async () => {
+      try {
+        await api(`/api/novels/${state.current.id}/rules`,
+          jsonReq('PUT', { rules: $('#rules-text').value }));
+        closeModal();
+        toast('本书规则已保存');
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  }
+
+  async function openBatchReplace() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    await flushSave();
+    await refreshChapters();
+    const boxes = state.chapterCache.length
+      ? state.chapterCache.map((ch) => `<label class="ctx-item">
+          <input type="checkbox" data-batch-ch="${ch.index}" />
+          <span class="ci-title">${escapeHtml(ch.title)}</span>
+          <span class="ci-meta">${ch.word_count} 字</span>
+        </label>`).join('')
+      : '<div class="ctx-empty">这本书还没有章节。</div>';
+    openModal(`
+      <div class="modal-head">
+        <div style="flex:1">
+          <h3>批量替换</h3>
+          <p>改名、统一称谓、删口头禅。先生成逐段差异，确认后才写入正文。</p>
+        </div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <div class="field-row">
+          <div class="field"><label>查找</label><input id="batch-find" type="text" placeholder="林砚" /></div>
+          <div class="field"><label>替换为（留空即删除）</label><input id="batch-replace-text" type="text" placeholder="沈砚" /></div>
+        </div>
+        <div class="field">
+          <label>范围（不勾选 = 全书）</label>
+          <div class="batch-chapters">${boxes}</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" data-close>取消</button>
+        <button class="primary-btn" id="batch-preview">预览改动</button>
+      </div>
+    `, { wide: true });
+
+    const root = $('#modal-root');
+    root.querySelector('#batch-preview').addEventListener('click', async () => {
+      const find = root.querySelector('#batch-find').value;
+      const replace = root.querySelector('#batch-replace-text').value;
+      const chapters = [...root.querySelectorAll('[data-batch-ch]:checked')]
+        .map((el) => Number(el.dataset.batchCh));
+      if (!find) { toast('请先填写要查找的内容', 'error'); return; }
+      try {
+        const res = await api(`/api/novels/${state.current.id}/batch-replace`, jsonReq('POST', {
+          find, replace, chapters,
+        }));
+        if (!res.edit) { toast('没有找到匹配内容', 'error'); return; }
+        closeModal();
+        injectEditMessage(
+          res.edit,
+          `**批量替换**：${find} → ${replace || '（删除）'}，共 ${res.count} 处。请在正文里逐段确认。`,
+        );
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  }
+
+  function injectEditMessage(edit, intro) {
+    const msg = { role: 'assistant', content: intro, tools: [], refs: [], edits: [edit] };
+    state.messages[state.mode].push(msg);
+    messagesBox.appendChild(messageNode(msg));
+    saveMessages();
+    renderChatEmpty();
+    scrollChatToBottom(true);
+    openReview(edit);
+  }
+
+  function jumpTo(position, len = 0) {
+    closeModal();
+    if (state.reviewEditId) closeReview();
+    const body = $('#workspace-body');
+    editor.focus();
+    editor.setSelectionRange(position, position + Math.max(1, len));
+    const total = editor.value.length || 1;
+    const ratio = Math.max(0, Math.min(1, position / total));
+    body.scrollTop = ratio * Math.max(0, editor.scrollHeight - body.clientHeight);
+  }
+
+  async function openSearch() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    openModal(`
+      <div class="modal-head">
+        <div style="flex:1"><h3>全书检索</h3><p>按当前正文搜索，点结果跳到对应位置。</p></div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <div class="kb-search">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+            <circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" />
+          </svg>
+          <input id="book-q" placeholder="人名、物品、台词…" />
+        </div>
+        <div class="search-meta" id="book-meta"></div>
+        <div class="search-list" id="book-results"></div>
+      </div>
+      <div class="modal-foot"><button class="ghost-btn" data-close>关闭</button></div>
+    `, { wide: true });
+
+    const input = $('#book-q');
+    const results = $('#book-results');
+    const meta = $('#book-meta');
+    input.focus();
+
+    const run = debounce(async () => {
+      const q = input.value.trim();
+      if (!q) { results.innerHTML = ''; meta.textContent = ''; return; }
+      try {
+        const res = await api(`/api/novels/${state.current.id}/search`,
+          jsonReq('POST', { q }));
+        meta.textContent = `命中 ${res.results.length} 处`;
+        results.innerHTML = res.results.length
+          ? res.results.map((r) => `<button class="search-item" data-path="${escapeHtml(r.path || '')}" data-pos="${r.position}" data-len="${q.length}">
+              <span class="si-chapter">${escapeHtml(r.chapter_title)}</span>
+              <span class="si-snippet">${escapeHtml(r.snippet)}</span>
+            </button>`).join('')
+          : '<div class="empty-note">没有命中。</div>';
+      } catch (err) { meta.textContent = err.message; }
+    }, 220);
+
+    input.addEventListener('input', run);
+    results.addEventListener('click', (e) => {
+      const item = e.target.closest('[data-pos]');
+      if (!item) return;
+      jumpToResult(item.dataset.path || '', Number(item.dataset.pos), Number(item.dataset.len) || 0);
+    });
+  }
+
+  async function openStoryState() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    await flushSave();
+    let data;
+    try {
+      data = await api(`/api/novels/${state.current.id}/story-state`);
+    } catch (err) { toast(err.message, 'error'); return; }
+    const g = data.guard || {};
+    const label = { ok: '通过', warn: '有提醒', block: '阻断' }[g.status] || g.status || '未知';
+    const listHtml = (items) => (items && items.length)
+      ? `<ul class="story-issues">${items.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul>`
+      : '<p class="muted">无</p>';
+    const active = (data.active_foreshadow || []).map((f) =>
+      `<li>${escapeHtml(f.id || '')} ${escapeHtml(f.summary || '')}（${escapeHtml(f.status || '')}）</li>`).join('');
+    openModal(`
+      <div class="modal-head">
+        <div style="flex:1"><h3>写作工程</h3><p>写前守卫 · 追踪状态卡 · 双时间线（作者真相 / 读者已知）</p></div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <div class="story-guard status-${escapeHtml(g.status || 'ok')}">
+          <strong>写前检查：目标第${escapeHtml(g.chapter || '?')}章 · ${escapeHtml(label)}</strong>
+        </div>
+        <div class="story-block"><h4>阻断项</h4>${listHtml(g.blocking)}</div>
+        <div class="story-block"><h4>提醒</h4>${listHtml(g.warnings)}</div>
+        <div class="story-block"><h4>建议</h4>${listHtml(g.suggestions)}</div>
+        <div class="story-block"><h4>活跃伏笔</h4>${active ? `<ul class="story-issues">${active}</ul>` : '<p class="muted">无</p>'}</div>
+        <div class="story-block"><h4>续写状态卡（追踪/上下文.md）</h4>
+          <pre class="story-card">${escapeHtml(g.status_card || '（尚无追踪状态）')}</pre>
+        </div>
+        <p class="muted" style="font-size:11px">追踪文件在左侧「作品文件 → 追踪」；更新追踪请让 agent 调用 update_story_tracking，不要手改自动生成的派生文件。</p>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" id="story-refresh">刷新</button>
+        <button class="primary-btn" data-close>知道了</button>
+      </div>
+    `, { wide: true });
+    const btn = $('#story-refresh');
+    if (btn) btn.addEventListener('click', openStoryState);
+  }
+
+  async function openLint() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    await runLintModal();
+  }
+
+  async function syncMemory() {
+    if (!state.current || state.current.kind !== 'draft') return;
+    if (state.streaming) { toast('等当前回复结束再同步', 'error'); return; }
+    await flushSave();
+    const file = state.currentFile ? state.currentFile.path : '刚改完的章节';
+    chatInput.value = `刚改完 ${file}。请按「连续性维护」检查并更新 记忆/ 中相关的文件（人物状态、时间线、伏笔、道具、关系）；没有变化就明确说「记忆无需更新」。`;
+    autoGrowChat();
+    chatInput.focus();
+    await sendChat();
+  }
+
+  async function runLintModal() {
+    let issues = [];
+    try {
+      const res = await api(`/api/novels/${state.current.id}/lint`,
+        jsonReq('POST', {}));
+      issues = res.issues || [];
+    } catch (err) { toast(err.message, 'error'); return; }
+
+    const rows = issues.length
+      ? issues.map((it) => `<button class="lint-item ${it.level}" data-path="${escapeHtml(it.path || '')}" data-pos="${it.file_position != null ? it.file_position : it.position}" data-len="10">
+          <span class="li-title">${escapeHtml(it.title)}</span>
+          <span class="li-meta">${escapeHtml(it.chapter)}</span>
+          <span class="li-advice">${escapeHtml(it.advice)}</span>
+        </button>`).join('')
+      : '<div class="empty-note">没有发现机械性问题。</div>';
+
+    openModal(`
+      <div class="modal-head">
+        <div style="flex:1"><h3>一致性检查</h3><p>章节序号、标题格式、标点混用、超长段落、本书禁用词。</p></div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body"><div class="lint-list">${rows}</div></div>
+      <div class="modal-foot">
+        <button class="ghost-btn" id="lint-rerun">重新检查</button>
+        <button class="primary-btn" data-close>知道了</button>
+      </div>
+    `, { wide: true });
+
+    $('#lint-rerun').addEventListener('click', runLintModal);
+    $('#modal-root .lint-list').addEventListener('click', (e) => {
+      const item = e.target.closest('[data-pos]');
+      if (!item) return;
+      jumpToResult(item.dataset.path || '', Number(item.dataset.pos), Number(item.dataset.len) || 0);
+    });
   }
 
   // ---------------------------------------------------------------- import
@@ -1043,20 +2822,23 @@
 
   async function pollBatch(items, onProgress) {
     const total = items.length;
-    for (let i = 0; i < 800; i += 1) {
+    const terminal = new Set(['done', 'error', 'interrupted', 'canceled']);
+    for (;;) {
       const jobs = await Promise.all(
         items.map((it) => api(`/api/jobs/${it.job_id}`).catch(() => null)));
-      const ok = jobs.filter((j) => j && j.status === 'done');
-      const failed = jobs.filter((j) => j && j.status === 'error');
+      const finished = jobs.filter((j) => j && terminal.has(j.status));
+      const failed = jobs.filter((j) => j && j.status !== 'done' && terminal.has(j.status));
       const running = jobs.find((j) => j && (j.status === 'running' || j.status === 'queued'));
-      const progress = (ok.length + failed.length + (running ? (running.progress || 0) : 0)) / total;
+      const progress = jobs.reduce((sum, j) => {
+        if (!j) return sum;
+        return sum + (terminal.has(j.status) ? 1 : Math.max(0, Math.min(1, j.progress || 0)));
+      }, 0) / total;
       if (onProgress) {
-        onProgress(progress, `已完成 ${ok.length}/${total}${running ? ' · ' + (running.message || '拆解中') : ''}`);
+        onProgress(progress, `已完成 ${finished.length}/${total}${running ? ' · ' + (running.message || '拆解中') : ''}`);
       }
-      if (ok.length + failed.length === total) return { jobs, failed };
-      await new Promise((r) => setTimeout(r, 700));
+      if (finished.length === total) return { jobs, failed };
+      await new Promise((r) => setTimeout(r, 900));
     }
-    throw new Error('批量拆解超时');
   }
 
   async function collectDroppedFiles(dataTransfer) {
@@ -1091,14 +2873,29 @@
   }
 
   async function pollJob(jobId, onProgress) {
-    for (let i = 0; i < 400; i += 1) {
-      const job = await api(`/api/jobs/${jobId}`);
-      if (onProgress) onProgress(job.progress || 0, job.message || '处理中');
+    let networkErrors = 0;
+    for (;;) {
+      let job;
+      try {
+        job = await api(`/api/jobs/${jobId}`);
+        networkErrors = 0;
+      } catch (err) {
+        networkErrors += 1;
+        if (networkErrors >= 6) throw err;
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      if (onProgress) onProgress(job.progress || 0, job.message || '处理中', job);
       if (job.status === 'done') return job;
-      if (job.status === 'error') throw new Error(job.message || '拆解失败');
-      await new Promise((r) => setTimeout(r, 700));
+      if (job.status === 'error' || job.status === 'interrupted' || job.status === 'canceled') {
+        const fallback = { error: '拆解失败', interrupted: '拆解已中断', canceled: '已取消' }[job.status];
+        const err = new Error(job.message || fallback);
+        err.job = job;
+        err.status = job.status;
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, job.status === 'queued' ? 1200 : 800));
     }
-    throw new Error('任务超时');
   }
 
   $('#open-import').addEventListener('click', openImportModal);
@@ -1185,15 +2982,24 @@
     const badge = $('#engine-badge');
     if (!state.health) return;
     const rt = state.health.runtime;
+    const searchLabel = rt.search && rt.search.enabled ? '可用' : '未配置';
     if (rt.model_enabled) {
       badge.className = 'engine-badge llm';
       badge.querySelector('.engine-text').textContent = `${rt.provider_label} · ${rt.model}`;
-      badge.title = '已连接大模型。拆书与对话都会使用模型能力。';
+      badge.title = `已连接大模型（${rt.model_source === 'settings' ? '后台模型配置' : '环境变量'}）。拆书与对话都会使用模型能力。点击打开模型配置。联网搜索：${searchLabel}。`;
     } else {
       badge.className = 'engine-badge local';
       badge.querySelector('.engine-text').textContent = '本地演示引擎';
-      badge.title = '未检测到模型 API Key。规则拆书与本地检索可用；设置 NOVELBUDDY_API_KEY 后启用大模型。';
+      badge.title = `未检测到模型 API Key。规则拆书与本地检索可用；点击打开后台「模型配置」填写 Key，或设置 NOVELBUDDY_API_KEY 后启用大模型。联网搜索：${searchLabel}。`;
     }
+  }
+
+  const engineBadge = $('#engine-badge');
+  if (engineBadge) {
+    engineBadge.style.cursor = 'pointer';
+    engineBadge.addEventListener('click', () => {
+      window.location.href = '/admin#model-section';
+    });
   }
 
   // ---------------------------------------------------------------- boot
@@ -1252,13 +3058,90 @@
     });
   }
 
-  $('#draft-list').addEventListener('click', (e) => {
+  function handleNovelListClick(e) {
+    const del = e.target.closest('[data-del-novel]');
+    if (del) {
+      e.preventDefault();
+      e.stopPropagation();
+      confirmDeleteNovel(del.dataset.delNovel);
+      return;
+    }
     const item = e.target.closest('.novel-item');
     if (item) selectNovel(item.dataset.id);
+  }
+
+  function confirmDeleteNovel(id) {
+    const novel = [...state.drafts, ...state.kbs].find((n) => n.id === id);
+    if (!novel) return;
+    const extra = novel.kind === 'draft'
+      ? '该作品的章节/构思/记忆文件会一并从磁盘删除'
+      : '该参考作品拆出的知识库卡片会一并删除';
+    openModal(`
+      <div class="modal-head">
+        <div><h3>删除作品</h3><p>删除后不可恢复，${extra}。</p></div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <p class="del-warn">确定删除《${escapeHtml(novel.title)}》吗？</p>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" data-close>取消</button>
+        <button class="primary-btn danger" id="confirm-del-novel">确认删除</button>
+      </div>
+    `);
+    const btn = $('#confirm-del-novel');
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        if (state.current && state.current.id === id) await flushSave();
+        await api(`/api/novels/${id}`, { method: 'DELETE' });
+        closeModal();
+        toast(`已删除《${novel.title}》`);
+        const wasCurrent = state.current && state.current.id === id;
+        if (wasCurrent) {
+          state.current = null;
+          state.currentFile = null;
+          state.files = null;
+          $('#doc-title').value = '';
+          $('#breadcrumb .crumb-now').textContent = '未选择作品';
+          $('#doc-actions').innerHTML = '';
+          $('#file-section').hidden = true;
+          $('#kb-view').hidden = true;
+          $('#editor-view').hidden = false;
+          editor.value = '';
+          resetEditorHeight();
+          updateWordCount();
+          renderHero();
+        }
+        await refreshNovels();
+        if (wasCurrent) {
+          const next = state.drafts[0] || state.kbs[0];
+          if (next) await selectNovel(next.id);
+        }
+      } catch (err) {
+        btn.disabled = false;
+        toast(err.message, 'error');
+      }
+    });
+  }
+
+  $('#draft-list').addEventListener('click', handleNovelListClick);
+  $('#kb-list').addEventListener('click', handleNovelListClick);
+
+  $('#main-menu-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('#main-menu').hidden = !$('#main-menu').hidden;
   });
-  $('#kb-list').addEventListener('click', (e) => {
-    const item = e.target.closest('.novel-item');
-    if (item) selectNovel(item.dataset.id);
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.main-menu-wrap')) $('#main-menu').hidden = true;
+  });
+  $('#menu-import').addEventListener('click', () => {
+    $('#main-menu').hidden = true;
+    openImportModal();
+  });
+  $('#menu-inspirations').addEventListener('click', () => {
+    $('#main-menu').hidden = true;
+    openInspirations();
   });
 
   boot();

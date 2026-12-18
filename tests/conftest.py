@@ -30,7 +30,7 @@ def seeded_db():
 def kb_novel_id():
     with db.db() as conn:
         row = conn.execute(
-            "SELECT id FROM novels WHERE kind='kb' ORDER BY created_at LIMIT 1"
+            "SELECT id FROM novels WHERE kind='kb' ORDER BY rowid LIMIT 1"
         ).fetchone()
     assert row
     return row["id"]
@@ -40,7 +40,7 @@ def kb_novel_id():
 def draft_novel_id():
     with db.db() as conn:
         row = conn.execute(
-            "SELECT id FROM novels WHERE kind='draft' ORDER BY created_at LIMIT 1"
+            "SELECT id FROM novels WHERE kind='draft' ORDER BY rowid LIMIT 1"
         ).fetchone()
     assert row
     return row["id"]

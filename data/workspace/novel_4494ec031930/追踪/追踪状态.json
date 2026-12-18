@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "book_title": "未命名作品",
+  "last_chapter": 0,
+  "updated_at": "2026-12-18T01:33:07+00:00",
+  "context": {
+    "position": {
+      "volume": "第一卷",
+      "volume_start_chapter": 1,
+      "story_time": "",
+      "scene": ""
+    },
+    "long_term_constraints": [],
+    "active_character_names": [],
+    "continuity_risks": [],
+    "recent_chapters": [],
+    "next_chapter_commitments": []
+  },
+  "character_snapshots": {},
+  "foreshadow": [],
+  "timeline_events": [],
+  "chapter_records": {}
+}

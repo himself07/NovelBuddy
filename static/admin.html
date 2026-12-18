@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NovelBuddy · 后台管理</title>
+  <style>
+    :root {
+      --bg: #f5f2ec; --paper: #fffdf8; --ink: #2b2722; --muted: #8b8175;
+      --line: #e6ded1; --accent: #b4542f; --ok: #2f6f5e; --warn: #a8552c;
+      --danger: #a33; --serif: "Songti SC", "Noto Serif SC", serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); }
+    header {
+      display: flex; align-items: center; gap: 16px; padding: 18px 28px;
+      background: var(--paper); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5;
+    }
+    header h1 { margin: 0; font-family: var(--serif); font-size: 18px; }
+    header .sub { color: var(--muted); font-size: 12px; }
+    header .spacer { flex: 1; }
+    header input {
+      border: 1px solid var(--line); background: #fff; border-radius: 8px;
+      padding: 7px 10px; font-size: 12px; width: 220px;
+    }
+    header button, .btn-link, .panel button {
+      border: 1px solid var(--line); background: var(--paper); border-radius: 8px;
+      padding: 7px 12px; font-size: 12px; cursor: pointer;
+    }
+    header button:hover, .btn-link:hover, .panel button:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-link { text-decoration: none; color: var(--ink); display: inline-flex; align-items: center; }
+    .panel button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .panel button.primary:hover { color: #fff; filter: brightness(1.05); }
+    .panel button.danger-btn { color: var(--danger); border-color: #e5bdbd; }
+    .panel button.danger-btn:hover { border-color: var(--danger); color: var(--danger); }
+    .panel button:disabled { opacity: .5; cursor: default; }
+    .model-panel { padding: 14px; }
+    .model-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+    .model-field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+    .model-field.wide { grid-column: 1 / -1; }
+    .model-field input, .model-field select {
+      border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px;
+      font-size: 12px; background: #fff; color: var(--ink);
+    }
+    .model-actions { margin-top: 12px; }
+    .model-note { margin-top: 8px; font-size: 11px; line-height: 1.6; }
+    @media (max-width: 700px) { .model-grid { grid-template-columns: 1fr; } }
+    main { padding: 22px 28px 60px; max-width: 1520px; margin: 0 auto; }
+    .cards { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin-bottom: 22px; }
+    .card {
+      background: var(--paper); border: 1px solid var(--line); border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .card .label { color: var(--muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+    .card .value { font-family: var(--serif); font-size: 24px; margin-top: 6px; }
+    .card .note { color: var(--muted); font-size: 11px; margin-top: 4px; }
+    section { margin-top: 24px; }
+    section h2 { font-family: var(--serif); font-size: 15px; margin: 0 0 10px; }
+    section h2 .hint { font-family: var(--sans); font-weight: 400; font-size: 11px; color: var(--muted); margin-left: 8px; }
+    .panel { background: var(--paper); border: 1px solid var(--line); border-radius: 12px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; white-space: nowrap; }
+    th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; letter-spacing: .05em; background: #faf7f0; }
+    tr:last-child td { border-bottom: 0; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .pill { padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); }
+    .pill.done { color: var(--ok); border-color: #b9d8cf; background: #eef7f4; }
+    .pill.error { color: #a33; border-color: #e5bdbd; background: #fbefef; }
+    .pill.processing, .pill.running, .pill.queued, .pill.interrupted { color: var(--warn); border-color: #e8cfb9; background: #fbf4ec; }
+    .muted { color: var(--muted); }
+    .duplicate { color: var(--warn); }
+
+    .asset-tabs { display: flex; gap: 8px; margin: 0 0 10px; }
+    .asset-tab {
+      border: 1px solid var(--line); background: var(--paper); border-radius: 999px;
+      padding: 6px 14px; font-size: 12px; cursor: pointer; color: var(--ink);
+    }
+    .asset-tab:hover { border-color: var(--accent); color: var(--accent); }
+    .asset-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .asset-badge { color: var(--warn); font-size: 10.5px; }
+    .skills-layout {
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1.25fr) minmax(320px, .9fr);
+      gap: 12px;
+      align-items: stretch;
+    }
+    .skills-side, .skill-editor-wrap, .skill-chat-wrap { display: flex; flex-direction: column; min-height: 560px; max-height: 760px; }
+    .skills-tools { display: flex; gap: 6px; padding: 10px; border-bottom: 1px solid var(--line); }
+    .skills-tools input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; font-size: 12px; }
+    .skills-tools button { padding: 7px 9px; white-space: nowrap; }
+    .skills-list { overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+    .skill-item {
+      width: 100%; text-align: left; border: 1px solid transparent !important;
+      background: transparent !important; border-radius: 9px; padding: 9px 10px;
+      display: flex; flex-direction: column; gap: 3px;
+    }
+    .skill-item:hover { background: #faf7f0 !important; }
+    .skill-item.active { background: #f7efe8 !important; border-color: #e8cfb9 !important; }
+    .skill-item b { font-size: 13px; font-weight: 600; }
+    .skill-item span { font-size: 10.5px; color: var(--muted); }
+    .skill-item p { margin: 0; font-size: 11px; color: var(--ink); opacity: .78; line-height: 1.5;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .skill-import-panel { border-top: 1px solid var(--line); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .skill-import-panel input, .skill-import-panel textarea {
+      width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 8px 9px; font-size: 12px;
+    }
+    .skill-import-panel textarea { min-height: 130px; font-family: var(--mono); resize: vertical; }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .skill-editor-head, .skill-chat-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-bottom: 1px solid var(--line);
+    }
+    .skill-editor-head b { font-size: 13px; }
+    .skill-editor-head .muted { font-size: 11px; margin-left: 8px; }
+    #skill-name-input {
+      margin: 10px 12px 0; border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px;
+      font-size: 12px; background: #fff;
+    }
+    #skill-editor {
+      flex: 1; min-height: 350px; margin: 10px 12px; padding: 12px;
+      border: 1px solid var(--line); border-radius: 10px; background: #fff;
+      font-family: var(--mono); font-size: 12px; line-height: 1.65; resize: vertical; white-space: pre;
+      overflow: auto;
+    }
+    #skill-status { padding: 0 12px 10px; font-size: 11.5px; min-height: 18px; }
+    #skill-status.err { color: var(--danger); }
+    #skill-status.ok { color: var(--ok); }
+    .skill-chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .smsg { max-width: 94%; padding: 8px 10px; border-radius: 10px; font-size: 12px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
+    .smsg.user { align-self: flex-end; background: #f3e4da; border: 1px solid #e8cfb9; }
+    .smsg.assistant { align-self: flex-start; background: #faf7f0; border: 1px solid var(--line); }
+    .smsg .tool-note { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+    .skill-chat-input-row { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
+    .skill-chat-input-row textarea {
+      flex: 1; min-height: 56px; max-height: 140px; resize: vertical;
+      border: 1px solid var(--line); border-radius: 8px; padding: 8px 9px; font-size: 12px;
+    }
+    .skill-chat-input-row button { align-self: flex-end; }
+    .skill-chat-hint { padding: 0 12px 10px; font-size: 10.5px; line-height: 1.5; }
+    @media (max-width: 1200px) { .skills-layout { grid-template-columns: 240px 1fr; } .skill-chat-wrap { grid-column: 1 / -1; min-height: 420px; } }
+    @media (max-width: 1100px) { .cards { grid-template-columns: repeat(3, 1fr); } }
+    @media (max-width: 700px) { .cards { grid-template-columns: repeat(2, 1fr); } main { padding: 16px; } .skills-layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>NovelBuddy 后台管理</h1>
+      <div class="sub">拆书成本、入库质量、重复过滤与模型用量</div>
+    </div>
+    <div class="spacer"></div>
+    <a class="btn-link" href="/">← 返回工作台</a>
+    <input id="admin-token" placeholder="Admin token（未启用可留空）" />
+    <button id="refresh">刷新</button>
+  </header>
+
+  <main>
+    <div class="cards" id="cards"></div>
+
+    <section id="model-section">
+      <h2>Agent 模型配置 <span class="hint" id="model-active">配置后立即生效；Key 仅保存在本机 data/model_config.json（已加入 .gitignore）</span></h2>
+      <div class="panel model-panel">
+        <div class="model-grid">
+          <label class="model-field">
+            <span>服务商</span>
+            <select id="model-provider"></select>
+          </label>
+          <label class="model-field">
+            <span>模型名</span>
+            <input id="model-model" placeholder="例如 deepseek-chat / glm-4-plus" />
+          </label>
+          <label class="model-field wide">
+            <span>API Key</span>
+            <input id="model-api-key" type="password" autocomplete="off" placeholder="填写 API Key；已配置时可留空保持不变" />
+          </label>
+          <label class="model-field wide">
+            <span>Base URL（OpenAI 兼容端点 /v1）</span>
+            <input id="model-base-url" placeholder="https://api.deepseek.com/v1" />
+          </label>
+          <label class="model-field">
+            <span>Temperature（建议 0.3–0.7，越低越稳）</span>
+            <input id="model-temperature" type="number" min="0" max="2" step="0.1" value="0.7" />
+          </label>
+        </div>
+        <div class="row model-actions">
+          <button id="model-save" class="primary">保存并立即生效</button>
+          <button id="model-test">测试连接</button>
+          <button id="model-clear" class="danger-btn">清除后台配置（跟随 .env）</button>
+          <span id="model-status" class="muted"></span>
+        </div>
+        <div class="model-note muted" id="model-note"></div>
+      </div>
+    </section>
+
+    <section id="skills-section">
+      <h2>Agent 资产管理 <span class="hint" id="asset-hint">技能（skills/）、专职角色（agent_assets/roles/）与工具定义（agent_assets/tools/）都可查询、编辑、新建、删除，也可以让右侧资产助手通过对话完成</span></h2>
+      <div class="asset-tabs" id="asset-tabs">
+        <button class="asset-tab active" data-asset-type="skills">技能</button>
+        <button class="asset-tab" data-asset-type="roles">角色</button>
+        <button class="asset-tab" data-asset-type="tools">工具</button>
+      </div>
+      <div class="skills-layout">
+        <div class="skills-side panel">
+          <div class="skills-tools">
+            <input id="skill-search" placeholder="搜索技能…" />
+            <button id="skill-new" title="新建资产">＋ 新建</button>
+            <button id="skill-import" title="导入 Markdown / 资产卡片">导入</button>
+          </div>
+          <div id="skills-list" class="skills-list"></div>
+          <div id="skill-import-panel" class="skill-import-panel" hidden>
+            <input id="skill-import-name" placeholder="资产名（可留空，自动识别）" />
+            <textarea id="skill-import-content" placeholder="粘贴带 frontmatter 的 Markdown 卡片或文档内容…"></textarea>
+            <div class="row">
+              <button id="skill-import-file-btn">选择 .md 文件</button>
+              <input type="file" id="skill-import-file" accept=".md,.markdown,.txt" hidden />
+              <button id="skill-import-submit" class="primary">导入</button>
+              <button id="skill-import-cancel">取消</button>
+            </div>
+            <div id="skill-import-msg" class="muted"></div>
+          </div>
+        </div>
+
+        <div class="skill-editor-wrap panel">
+          <div class="skill-editor-head">
+            <div><b id="skill-editor-name">未选择技能</b><span class="muted" id="skill-editor-meta"></span></div>
+            <div class="row">
+              <button id="skill-reload">重载</button>
+              <button id="skill-save" class="primary">保存</button>
+              <button id="skill-delete" class="danger-btn">删除</button>
+            </div>
+          </div>
+          <input id="skill-name-input" placeholder="资产名（新建时填写）" disabled />
+          <textarea id="skill-editor" spellcheck="false" placeholder="从左侧选择资产，或点「＋ 新建」创建。"></textarea>
+          <div id="skill-status" class="muted"></div>
+        </div>
+
+        <div class="skill-chat-wrap panel">
+          <div class="skill-chat-head">
+            <div><b>资产助手</b> <span class="muted" id="skill-chat-mode"></span></div>
+            <button id="skill-chat-clear">清空对话</button>
+          </div>
+          <div id="skill-chat-messages" class="skill-chat-messages"></div>
+          <div class="skill-chat-input-row">
+            <textarea id="skill-chat-input" placeholder="让 agent 列出、查看、优化、新增、导入或删除技能/角色/工具…"></textarea>
+            <button id="skill-chat-send" class="primary">发送</button>
+          </div>
+          <div class="skill-chat-hint muted">例如：「列出角色」「查看 审稿编辑」「优化『爽点设计』」「给审稿编辑加一个检查项」「新建流程工具…」「导入以下 SKILL.md / 角色卡片：…」「删除工具 旧工具」。未配置模型时仍支持本地指令：列出 / 查看 / 删除 / 粘贴带 frontmatter 的卡片导入。</div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>最近拆书任务</h2>
+      <div class="panel"><table id="jobs"><thead></thead><tbody></tbody></table></div>
+    </section>
+
+    <section>
+      <h2>知识库书目</h2>
+      <div class="panel"><table id="books"><thead></thead><tbody></tbody></table></div>
+    </section>
+
+    <section>
+      <h2>模型用量</h2>
+      <div class="panel"><table id="models"><thead></thead><tbody></tbody></table></div>
+    </section>
+
+    <section>
+      <h2>每日报表</h2>
+      <div class="panel"><table id="daily"><thead></thead><tbody></tbody></table></div>
+    </section>
+  </main>
+
+  <script src="/static/admin.js"></script>
+</body>
+</html>

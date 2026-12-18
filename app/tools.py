@@ -8,17 +8,25 @@ from __future__ import annotations
 
 import contextvars
 import json
+import re
+from pathlib import Path
 from typing import Any
 
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.tool import Toolkit
 from agentscope.skill import LocalSkillLoader
 
-from . import db, retrieve
+from . import agent_assets
+from . import chapters as chapters_module
+from . import db, editops, retrieve, skills_store, story_state
+from . import memory_index
+from . import review as review_module
+from . import workspace as workspace_module
 from .config import SKILLS_DIR
+from .diff import build_edit
 from .extract import analyze_text
 from .taxonomy import BEAT_TYPES, type_name
-from .textproc import truncate
+from .textproc import truncate, word_count
 
 _current: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
     "novelbuddy_context", default={}
@@ -44,19 +52,27 @@ def search_beats(
     beat_type: str = "",
     precision: int = 2,
     limit: int = 6,
+    kind: str = "trope",
 ) -> str:
-    """在网文爽点知识库中检索参考案例。
+    """在网文知识库中检索参考卡片。
 
-    当用户想要灵感、要找"类似桥段"、要对比同类作品时，先调用本工具，再基于结果给建议。
+    知识库有三种粒度：
+    - trope（桥段卡）：1-3 章内的最小爽点单元，写具体章节、抠爽点时用；
+    - story（故事卡）：多章剧情蓝图（起承转合/明暗双线/多维影响），规划卷和大纲时用；
+    - character（人设卡）：不绑定剧情的抽象性格说明书，设计人物时用。
+
+    当用户想要灵感、要找"类似桥段"、要对比同类作品、要设计人物或剧情线时，先调用本工具，再基于结果给建议。
 
     Args:
-        query: 自然语言描述，例如"退婚当众打脸""主角越阶反杀""开篇获得金手指"。
-        beat_type: 可选，爽点类型：打脸/装逼/升级突破/夺宝机缘/绝境反杀/身份揭露/收服人心/复仇雪耻/情感升温/护短救人/金手指/智谋布局/群像震慑/期待悬念/日常调剂。
+        query: 自然语言描述，例如"退婚当众打脸""主角越阶反杀""幕后操盘型大佬""女老板被同行围剿后破局"。
+        beat_type: 可选，桥段类型：打脸/装逼/升级突破/夺宝机缘/绝境反杀/身份揭露/收服人心/复仇雪耻/情感升温/护短救人/金手指/智谋布局/群像震慑/期待悬念/日常调剂。故事卡和人设卡不需要。
         precision: 召回精度，1=标签过滤（快），2=全文检索（默认），3=语义融合（深）。
         limit: 返回条数，1-12。
+        kind: 卡片粒度，trope/桥段卡、story/故事卡、character/人设卡，留空则全部。
     """
     result = retrieve.search(
         query,
+        kind=kind or None,
         beat_type=beat_type or None,
         precision=precision,
         limit=max(1, min(12, limit)),
@@ -67,6 +83,8 @@ def search_beats(
             "id": b["id"],
             "title": b["title"],
             "type_name": b["type_name"],
+            "kind": b.get("kind", "trope"),
+            "kind_name": b.get("kind_name", ""),
             "novel_title": b.get("novel_title", ""),
         }
         for b in result["results"]
@@ -76,29 +94,66 @@ def search_beats(
 
 
 def read_beat(beat_id: str) -> str:
-    """读取一张爽点卡的完整内容，包括原文场景，用于深入分析或改写参考。
+    """读取一张卡片的完整内容（桥段卡含原文场景；故事卡含分步剧情；人设卡含性格与行为逻辑），用于深入分析或改写参考。
 
     Args:
-        beat_id: 爽点卡 id，来自 search_beats 结果中的 [beat_id: ...]。
+        beat_id: 卡片 id，来自 search_beats 结果中的 [beat_id: ...]。
     """
     beat = retrieve.get_beat(beat_id)
     if not beat:
-        return "没有找到这张爽点卡，可能已被删除。"
+        return "没有找到这张卡片，可能已被删除。"
     current_context().setdefault("last_refs", []).append({
         "id": beat["id"],
         "title": beat["title"],
         "type_name": beat["type_name"],
+        "kind": beat.get("kind", "trope"),
+        "kind_name": beat.get("kind_name", ""),
         "novel_title": beat.get("novel_title", ""),
     })
-    return (
-        f"【{beat['type_name']}｜强度 {beat['intensity']}/5】{beat['title']}\n"
-        f"作品：《{beat.get('novel_title','')}》 {beat.get('chapter_title','')}\n"
-        f"概要：{beat['summary']}\n"
-        f"爽感机制：{beat['mechanism']}\n"
-        f"可迁移模板：{beat['template']}\n"
-        f"标签：{'、'.join(beat.get('tags') or [])}\n"
-        f"原文场景：\n{beat.get('scene_text') or beat.get('excerpt') or ''}"
-    )
+    payload = beat.get("payload") or {}
+    kind = beat.get("kind") or "trope"
+    lines = [
+        f"【{beat.get('kind_name') or kind}{'｜' + beat['type_name'] if kind == 'trope' else ''}"
+        f"｜质量 {beat.get('quality') or 0:g}】{beat['title']}",
+        f"作品：《{beat.get('novel_title','')}》 {beat.get('chapter_title','')}",
+    ]
+    if kind == "story":
+        lines.append(f"故事梗概：{beat['summary']}")
+        for i, step in enumerate(payload.get("steps") or [], 1):
+            lines.append(f"剧情{i}·{step.get('title','')}：{step.get('description','')}")
+            for sub in step.get("substeps") or []:
+                lines.append(f"  - {sub}")
+        lines_obj = payload.get("lines") or {}
+        if lines_obj.get("bright") or lines_obj.get("dark"):
+            lines.append(f"明线：{lines_obj.get('bright','')}")
+            lines.append(f"暗线：{lines_obj.get('dark','')}")
+        impact = payload.get("impact") or {}
+        for label, key in (("角色影响", "characters"), ("剧情影响", "plot"), ("格局影响", "world")):
+            if impact.get(key):
+                lines.append(f"{label}：{impact[key]}")
+    elif kind == "character":
+        lines.append(f"一句话概述：{beat['summary']}")
+        if payload.get("contrast"):
+            lines.append(f"反差：{payload['contrast']}")
+        for label, key in (("图什么", "wants"), ("不干啥", "avoids"), ("有啥毛病", "flaws"),
+                           ("说话习惯", "speech"), ("办事习惯", "action"), ("在书里干啥用", "usage")):
+            if payload.get(key):
+                lines.append(f"{label}：{payload[key]}")
+        if payload.get("traits"):
+            lines.append(f"性格关键词：{'、'.join(payload['traits'])}")
+        for ev in payload.get("evidence") or []:
+            lines.append(f"原文佐证：「{ev}」")
+    else:
+        lines.append(f"桥段梗概：{beat['summary']}")
+        for label, key in (("情绪钩子", "hook"), ("核心冲突", "conflict"),
+                           ("爽点释放", "release"), ("局部闭环", "loop")):
+            if payload.get(key):
+                lines.append(f"{label}：{payload[key]}")
+        lines.append(f"爽感机制：{beat['mechanism']}")
+        lines.append(f"可迁移模板：{beat['template']}")
+        lines.append(f"标签：{'、'.join(beat.get('tags') or [])}")
+        lines.append(f"原文场景：\n{beat.get('scene_text') or beat.get('excerpt') or ''}")
+    return "\n".join(lines)
 
 
 def list_beat_types() -> str:
@@ -166,6 +221,1166 @@ def analyze_draft(text: str = "") -> str:
     lines.append("\n建议：")
     lines.extend(f"- {a}" for a in advice)
     return "\n".join(lines)
+
+
+def read_draft(source: str = "draft", start: int = 0, length: int = 6000) -> str:
+    """读取编辑器里的正文或选中内容，改稿前用来拿到完整原文。
+
+    Args:
+        source: draft=编辑器全文，selection=当前选中内容。
+        start: 起始字符位置，从 0 开始；长文翻页时使用。
+        length: 本次读取的字符数，1-12000。
+    """
+    ctx = current_context()
+    text = ctx.get("selection") if source == "selection" else ctx.get("draft")
+    text = text or ""
+    if not text.strip():
+        return "编辑器里没有可读取的正文。"
+    start = max(0, int(start or 0))
+    length = max(1, min(12000, int(length or 6000)))
+    chunk = text[start:start + length]
+    header = f"共 {len(text)} 字，本次读取 {start}-{start + len(chunk)} 字。"
+    footer = ""
+    if not chunk:
+        return "起点超出正文长度。"
+    if start + len(chunk) < len(text):
+        footer = f"\n\n…还有 {len(text) - start - len(chunk)} 字，继续读取请用 start={start + len(chunk)}。"
+    return header + "\n" + chunk + footer
+
+
+def propose_edit(new_text: str, target: str = "auto", chapter: int = -1,
+                 note: str = "") -> str:
+    """把改稿结果提交到左侧编辑器，作者会看到逐段差异并决定接受或忽略。
+
+    当用户要求改写、润色、扩写、精简、调整节奏或重写对白时，调用本工具提交完整新文本，
+    不要在对话里贴长正文。作者会逐段接受，未接受的段落保持原样。
+
+    Args:
+        new_text: 改写后的完整文本。target=selection 时是替换选中内容的完整新文本；target=chapter 时是该章的完整新文本（含章节标题行）；target=draft 时是全文改写后的完整文本。
+        target: auto=有选中内容就改选区，否则改全文；selection=只改选中内容；chapter=只改某一章；draft=改全文。
+        chapter: 章节序号，从 0 开始，只在 target=chapter 时使用。先用 list_chapters 确认序号。
+        note: 一两句话说明这次改了什么，例如"压缩前两段铺垫，把冲突提前"。
+    """
+    ctx = current_context()
+    draft = ctx.get("draft") or ""
+    selection = ctx.get("selection") or ""
+    files = ctx.get("files") or {}
+    current_path = ctx.get("path") or ""
+    target = (target or "auto").strip().lower()
+    if target not in ("auto", "selection", "draft", "chapter", "file"):
+        return "target 只能是 auto / selection / chapter / draft / file。"
+    if target == "auto":
+        target = "selection" if selection.strip() else "draft"
+    if target == "file":
+        target = "draft"
+
+    range_start = range_end = None
+    chapter_index = chapter_title = None
+    path = current_path
+    file_text = None
+
+    if target == "chapter" and files:
+        paths = _chapter_file_paths(files)
+        if not paths:
+            return "工作区里还没有章节文件。"
+        try:
+            idx = int(chapter)
+        except (TypeError, ValueError):
+            return "chapter 必须是章节序号，先用 list_chapters 确认。"
+        if not 0 <= idx < len(paths):
+            return f"章节序号超出范围：共 {len(paths)} 章，序号从 0 开始。"
+        path = paths[idx]
+        old = files[path]
+        range_start, range_end = 0, len(old)
+        chapter_index = idx
+        chapter_title = path.split("/", 1)[-1].rsplit(".md", 1)[0]
+        file_text = old
+    elif target == "chapter":
+        chapters = chapters_module.list_chapters(draft)
+        if not chapters:
+            return "编辑器里没有可改的正文，无法提交改动。"
+        try:
+            idx = int(chapter)
+        except (TypeError, ValueError):
+            return "chapter 必须是章节序号，先用 list_chapters 确认。"
+        if not 0 <= idx < len(chapters):
+            return f"章节序号超出范围：共 {len(chapters)} 章，序号从 0 开始。"
+        ch = chapters[idx]
+        old = draft[ch["start"]:ch["end"]]
+        range_start, range_end = ch["start"], ch["end"]
+        chapter_index, chapter_title = idx, ch["title"]
+    elif target == "selection":
+        old = selection
+        range_start = ctx.get("selection_start")
+        range_end = ctx.get("selection_end")
+        if path:
+            file_text = draft
+    else:
+        old = draft
+        range_start, range_end = 0, len(draft)
+        if path:
+            file_text = draft
+
+    if not (old or "").strip():
+        return "编辑器里没有可改的正文，无法提交改动。"
+    if not (new_text or "").strip():
+        return "new_text 为空，未提交改动。"
+
+    edit = build_edit(
+        old, new_text, target, note,
+        range_start=range_start, range_end=range_end,
+        chapter_index=chapter_index, chapter_title=chapter_title,
+        path=path, file_text=file_text,
+    )
+    if edit is None:
+        return "提交的文本与原稿完全一致，没有产生改动。"
+
+    if target == "chapter":
+        scope = f"第 {chapter_index + 1} 章「{chapter_title}」"
+    elif target == "selection":
+        scope = "选中内容"
+    else:
+        scope = f"文件 {path}" if path else "全文"
+    result = _queue_edit(ctx, edit, scope)
+    if target == "chapter":
+        try:
+            ch_no = workspace_module.chapter_number(chapter_title or "") or (chapter_index + 1)
+            report = story_state.check_chapter_text(new_text, chapter=ch_no)
+            if report["status"] != "ok":
+                tail = [f"写后体检（第{ch_no}章）：{report['status']}"]
+                for issue in report["issues"][:6]:
+                    tail.append(f"- [{issue['severity']}] {issue['title']}：{issue['advice']}")
+                tail.append("请在回复中提醒作者这些问题；需要时用 story_post_check 复查。")
+                result += "\n" + "\n".join(tail)
+        except Exception:
+            pass
+    return result
+
+
+def _chapter_file_paths(files: dict[str, str]) -> list[str]:
+    paths = [p for p in files if p.startswith("章节/")]
+    def order(path: str) -> tuple[int, int, str]:
+        title = path.split("/", 1)[1].rsplit(".md", 1)[0]
+        num = workspace_module.chapter_number(title)
+        return (1 if num is None else 0, num or 0, title)
+    return sorted(paths, key=order)
+
+
+def _file_proposal(op: str, path: str, old: str, new: str, note: str) -> dict[str, Any]:
+    return {
+        "id": db.new_id("edit"),
+        "op": op,
+        "path": path,
+        "target": "file",
+        "note": note or "",
+        "old_text": old,
+        "new_text": new,
+        "file_text": old,
+        "hunks": [],
+        "counts": {"replace": 0, "insert": 0, "delete": 0},
+    }
+
+
+def _batch_proposal(changes: list[dict[str, Any]], note: str) -> dict[str, Any]:
+    total = sum(int(c.get("count") or 0) for c in changes)
+    return {
+        "id": db.new_id("edit"),
+        "op": "batch",
+        "path": "",
+        "target": "batch",
+        "note": note or "",
+        "old_text": "",
+        "new_text": "",
+        "hunks": [],
+        "counts": {"replace": total, "insert": 0, "delete": 0},
+        "files": changes,
+    }
+
+
+def _queue_edit(ctx: dict[str, Any], edit: dict[str, Any], scope: str) -> str:
+    pending = ctx.setdefault("pending_edits", [])
+    if len(pending) >= 6:
+        return "本轮已提交多处改动，请先等作者处理完再继续改稿。"
+    pending.append(edit)
+    op = edit.get("op") or "edit"
+    if op == "batch":
+        files = edit.get("files") or []
+        return (
+            f"已提交批量替换（{scope}，影响 {len(files)} 个文件、"
+            f"{edit['counts']['replace']} 处），作者确认后写入。"
+        )
+    if op == "create":
+        return f"已提交新建文件（{scope}），作者确认后写入。"
+    if op == "delete":
+        return f"已提交删除文件（{scope}），作者确认后生效。"
+    counts = edit["counts"]
+    return (
+        f"已提交到编辑器（{scope}，共 {len(edit['hunks'])} 段变化："
+        f"改写 {counts['replace']}、新增 {counts['insert']}、删除 {counts['delete']}），"
+        "作者会逐段接受或忽略。不要在对话里重复正文，只用两三句话说明改了什么、为什么。"
+    )
+
+
+def list_chapters() -> str:
+    """列出当前作品的章节结构：序号、标题、字数、文件路径。改某一章之前先用它确认序号。"""
+    ctx = current_context()
+    files = ctx.get("files") or {}
+    if files:
+        paths = _chapter_file_paths(files)
+        if not paths:
+            return "工作区里还没有章节文件。"
+        total = sum(word_count(files[p]) for p in paths)
+        lines = [f"共 {len(paths)} 章，总计 {total} 字："]
+        for i, path in enumerate(paths):
+            title = path.split("/", 1)[1].rsplit(".md", 1)[0]
+            lines.append(f"- [{i}] {title}（{word_count(files[path])} 字，{path}）")
+        lines.append("")
+        lines.append("改某一章用 propose_edit(target='chapter', chapter=序号)；新增/删除章节用 add_chapter / delete_chapter。")
+        return "\n".join(lines)
+
+    chapters = chapters_module.list_chapters(ctx.get("draft") or "")
+    if not chapters:
+        return "编辑器里还没有正文。"
+    total = sum(c["word_count"] for c in chapters)
+    lines = [f"共 {len(chapters)} 章，总计 {total} 字："]
+    for ch in chapters:
+        lines.append(f"- [{ch['index']}] {ch['title']}（{ch['word_count']} 字）")
+    lines.append("")
+    lines.append("改某一章用 propose_edit(target='chapter', chapter=序号)；新增/删除章节用 add_chapter / delete_chapter。")
+    return "\n".join(lines)
+
+
+def read_chapter(index: int = 0, start: int = 0, length: int = 8000) -> str:
+    """读取某一章的完整正文（含标题行），改稿或续写前使用。
+
+    Args:
+        index: 章节序号，从 0 开始，来自 list_chapters。
+        start: 章内起始字符位置，长章翻页时使用。
+        length: 本次读取的字符数，1-12000。
+    """
+    ctx = current_context()
+    files = ctx.get("files") or {}
+    if files:
+        paths = _chapter_file_paths(files)
+        if not paths:
+            return "工作区里还没有章节文件。"
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            return "index 必须是章节序号，先用 list_chapters 确认。"
+        if not 0 <= idx < len(paths):
+            return f"章节序号超出范围：共 {len(paths)} 章，序号从 0 开始。"
+        path = paths[idx]
+        block = files[path]
+        title = path.split("/", 1)[1].rsplit(".md", 1)[0]
+        start = max(0, int(start or 0))
+        length = max(1, min(12000, int(length or 8000)))
+        chunk = block[start:start + length]
+        header = f"【[{idx}] {title}（{path}）】共 {len(block)} 字，本次读取 {start}-{start + len(chunk)} 字。"
+        footer = ""
+        if start + len(chunk) < len(block):
+            footer = f"\n\n…本章还有 {len(block) - start - len(chunk)} 字，继续读取请用 start={start + len(chunk)}。"
+        return header + "\n" + chunk + footer
+
+    draft = ctx.get("draft") or ""
+    chapters = chapters_module.list_chapters(draft)
+    if not chapters:
+        return "编辑器里还没有正文。"
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        return "index 必须是章节序号，先用 list_chapters 确认。"
+    if not 0 <= idx < len(chapters):
+        return f"章节序号超出范围：共 {len(chapters)} 章，序号从 0 开始。"
+    ch = chapters[idx]
+    block = draft[ch["start"]:ch["end"]]
+    start = max(0, int(start or 0))
+    length = max(1, min(12000, int(length or 8000)))
+    chunk = block[start:start + length]
+    header = f"【[{idx}] {ch['title']}】共 {len(block)} 字，本次读取 {start}-{start + len(chunk)} 字。"
+    footer = ""
+    if start + len(chunk) < len(block):
+        footer = f"\n\n…本章还有 {len(block) - start - len(chunk)} 字，继续读取请用 start={start + len(chunk)}。"
+    return header + "\n" + chunk + footer
+
+
+def add_chapter(title: str, content: str, after: int = -1) -> str:
+    """在作品中新增一章，提交为改稿提案，由作者接受后写入。
+
+    Args:
+        title: 章节标题行，例如"第9章 夜雨"。要符合本书现有的章节命名习惯。
+        content: 本章正文，不含标题行。不要只写一句占位，至少给出这一章的主要场景与冲突。
+        after: 追加位置提示。文件按章节名排序，新章总按序号追加，插入中间需要作者手动调整。
+    """
+    ctx = current_context()
+    files = ctx.get("files") or {}
+    if files:
+        title = (title or "").strip()
+        if not title or not (content or "").strip():
+            return "title 和 content 都不能为空。"
+        if workspace_module.chapter_number(title) is None:
+            nums = [
+                workspace_module.chapter_number(p.split("/", 1)[1].rsplit(".md", 1)[0])
+                for p in _chapter_file_paths(files)
+            ]
+            nxt = max([n for n in nums if n] or [0]) + 1
+            title = f"第{nxt}章 {title}"
+        rel = f"章节/{workspace_module.safe_name(title)}.md"
+        if rel in files:
+            return f"章节文件已存在：{rel}"
+        body = f"{title}\n{(content or '').strip()}"
+        edit = _file_proposal("create", rel, "", body, f"新增章节：{title}")
+        return _queue_edit(ctx, edit, f"新增章节「{title}」")
+
+    draft = ctx.get("draft") or ""
+    if not draft.strip():
+        return "编辑器里还没有正文，无法新增章节。"
+    if not (title or "").strip() or not (content or "").strip():
+        return "title 和 content 都不能为空。"
+    chapters = chapters_module.list_chapters(draft)
+    if after < -1 or after >= len(chapters):
+        return f"after 超出范围：共 {len(chapters)} 章，序号从 0 开始，-1 表示末尾。"
+    new_text = chapters_module.insert_chapter(draft, title, content, after)
+    edit = build_edit(draft, new_text, "draft", f"新增章节：{title.strip()}",
+                      range_start=0, range_end=len(draft))
+    if edit is None:
+        return "没有产生改动。"
+    return _queue_edit(ctx, edit, f"新增章节「{title.strip()}」")
+
+
+def delete_chapter(index: int) -> str:
+    """删除一章（整章移除），提交为改稿提案，由作者接受后写入。
+
+    Args:
+        index: 要删除的章节序号，从 0 开始，来自 list_chapters。
+    """
+    ctx = current_context()
+    files = ctx.get("files") or {}
+    if files:
+        paths = _chapter_file_paths(files)
+        if len(paths) <= 1:
+            return "全书只有一章，不能删除。"
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            return "index 必须是章节序号，先用 list_chapters 确认。"
+        if not 0 <= idx < len(paths):
+            return f"章节序号超出范围：共 {len(paths)} 章，序号从 0 开始。"
+        path = paths[idx]
+        title = path.split("/", 1)[1].rsplit(".md", 1)[0]
+        edit = _file_proposal("delete", path, files[path], "", f"删除章节：{title}")
+        return _queue_edit(ctx, edit, f"删除章节「{title}」")
+
+    draft = ctx.get("draft") or ""
+    chapters = chapters_module.list_chapters(draft)
+    if len(chapters) <= 1:
+        return "全书只有一章，不能删除。"
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        return "index 必须是章节序号，先用 list_chapters 确认。"
+    if not 0 <= idx < len(chapters):
+        return f"章节序号超出范围：共 {len(chapters)} 章，序号从 0 开始。"
+    new_text = chapters_module.delete_chapter(draft, idx)
+    if new_text is None:
+        return "全书只有一章，不能删除。"
+    title = chapters[idx]["title"]
+    edit = build_edit(draft, new_text, "draft", f"删除章节：{title}",
+                      range_start=0, range_end=len(draft))
+    if edit is None:
+        return "没有产生改动。"
+    return _queue_edit(ctx, edit, f"删除章节「{title}」")
+
+
+def list_files() -> str:
+    """列出作品工作区的文件：章节 / 构思 / 记忆 / 追踪，并给出每个文件的路径。"""
+    files = current_context().get("files") or {}
+    if not files:
+        return "当前作品没有文件工作区（只有「我的作品」有）。"
+    groups: dict[str, list[str]] = {}
+    for path in files:
+        folder, name = path.split("/", 1)
+        groups.setdefault(folder, []).append(name)
+    lines = []
+    for folder in ("章节", "构思", "记忆", "追踪"):
+        names = groups.get(folder, [])
+        lines.append(f"{folder}/（{len(names)} 个文件）")
+        for name in sorted(names):
+            lines.append(f"- {folder}/{name}")
+    return "\n".join(lines)
+
+
+def read_file(path: str, start: int = 0, length: int = 8000) -> str:
+    """读取工作区里的一个文件（章节 / 构思 / 记忆），长文件可分页。
+
+    Args:
+        path: 相对路径，例如"章节/第3章 夜雨.md"、"记忆/人设状态.md"。
+        start: 起始字符位置。
+        length: 本次读取的字符数，1-20000。
+    """
+    try:
+        rel = workspace_module.safe_rel(path)
+    except ValueError as exc:
+        return str(exc)
+    files = current_context().get("files") or {}
+    if rel not in files:
+        return f"没有这个文件：{rel}。先用 list_files 查看。"
+    text = files[rel]
+    start = max(0, int(start or 0))
+    length = max(1, min(20000, int(length or 8000)))
+    chunk = text[start:start + length]
+    header = f"【{rel}】共 {len(text)} 字，本次读取 {start}-{start + len(chunk)} 字。"
+    footer = ""
+    if start + len(chunk) < len(text):
+        footer = f"\n\n…还有 {len(text) - start - len(chunk)} 字，继续读取请用 start={start + len(chunk)}。"
+    return header + "\n" + chunk + footer
+
+
+def write_file(path: str, content: str, note: str = "") -> str:
+    """提交整份文件改写，以逐段差异交给作者确认。用于章节、构思、规则、记忆文件。
+
+    Args:
+        path: 文件相对路径，例如"记忆/人设状态.md"。
+        content: 该文件的完整新内容（不要省略未改动的部分）。
+        note: 一句话说明这次改了什么。
+    """
+    try:
+        rel = workspace_module.safe_rel(path)
+    except ValueError as exc:
+        return str(exc)
+    files = current_context().get("files") or {}
+    if rel not in files:
+        return f"没有这个文件：{rel}。新建文件用 create_file。"
+    old = files[rel]
+    edit = build_edit(old, content, "file", note,
+                      range_start=0, range_end=len(old), path=rel, file_text=old)
+    if edit is None:
+        return "提交内容与原文件一致，没有产生改动。"
+    return _queue_edit(current_context(), edit, f"文件 {rel}")
+
+
+def create_file(path: str, content: str = "", note: str = "") -> str:
+    """在工作区新建一个 md 文件（章节/构思/记忆），由作者接受后写入。
+
+    Args:
+        path: 相对路径，例如"记忆/新角色.md"或"章节/第10章 归来.md"。
+        content: 文件初始内容。
+        note: 一句话说明为什么建这个文件。
+    """
+    try:
+        rel = workspace_module.safe_rel(path)
+    except ValueError as exc:
+        return str(exc)
+    files = current_context().get("files") or {}
+    if rel in files:
+        return f"文件已存在：{rel}"
+    edit = _file_proposal("create", rel, "", content or "", note or f"新建文件：{rel}")
+    return _queue_edit(current_context(), edit, f"新建 {rel}")
+
+
+def delete_file(path: str, note: str = "") -> str:
+    """删除工作区里的一个文件（整份移除），由作者接受后删除。
+
+    Args:
+        path: 文件相对路径。
+        note: 一句话说明为什么删除。
+    """
+    try:
+        rel = workspace_module.safe_rel(path)
+    except ValueError as exc:
+        return str(exc)
+    files = current_context().get("files") or {}
+    if rel not in files:
+        return f"没有这个文件：{rel}"
+    edit = _file_proposal("delete", rel, files[rel], "", note or f"删除文件：{rel}")
+    return _queue_edit(current_context(), edit, f"删除 {rel}")
+
+
+def _filled(text: str) -> bool:
+    return memory_index.is_filled(text)
+
+
+def workspace_status() -> str:
+    """检查 构思/ 与 记忆/ 哪些文件还是空模板，决定要不要先做设定采集。"""
+    files = current_context().get("files") or {}
+    if not files:
+        return "当前作品没有文件工作区（只有「我的作品」有）。"
+    rows: list[str] = []
+    empty: list[str] = []
+    for folder in ("构思", "记忆"):
+        for path in sorted(p for p in files if p.startswith(folder + "/")):
+            ok = _filled(files[path])
+            rows.append(f"- {path}：{'已填写' if ok else '空/模板'}")
+            if not ok:
+                empty.append(path)
+    head = (f"还有 {len(empty)} 个文件是空/模板。" if empty
+            else "构思和记忆都已有内容。")
+    tail = ("\n按「设定采集」一次问一两个问题，确认后用 write_file 写回；不要自己编设定。"
+            if empty else "")
+    return head + "\n" + "\n".join(rows) + tail
+
+
+def recall(query: str, limit: int = 8) -> str:
+    """在构思与记忆中按相关性检索，返回最相关的事实与出处。
+
+    上下文里的设定是筛选过的节选；需要某个角色、道具、事件或伏笔的更多细节时
+    调用本工具，不要要求整份读取记忆文件。
+
+    Args:
+        query: 角色名、道具名、事件或伏笔关键词。
+        limit: 返回条数，1-20。
+    """
+    files = current_context().get("files") or {}
+    if not files:
+        return "当前作品没有文件工作区。"
+    rows = memory_index.recall(files, query, max(1, min(20, limit)))
+    if not rows:
+        return f"构思和记忆里没有找到「{query}」。"
+    lines = [f"与「{query}」相关的设定（按相关性排序）："]
+    for i, row in enumerate(rows, 1):
+        chapter = f"（第{row['chapter']}章）" if row.get("chapter") else ""
+        lines.append(f"{i}. [{row['file']}]{chapter} {row['text']}")
+    return "\n".join(lines)
+
+
+def list_skills() -> str:
+    """列出 skills/ 下的技能及描述。优化或合并技能前先调用。"""
+    if not SKILLS_DIR.exists():
+        return "没有 skills 目录。"
+    rows = skills_store.list_skills(root=SKILLS_DIR)
+    lines = [
+        f"- {row['name']}（{row['title'] or row['name']}）：{row['description'] or '（无描述）'}"
+        for row in rows
+    ]
+    return "\n".join(lines) or "skills/ 下还没有技能。"
+
+
+def read_skill(name: str) -> str:
+    """读取一个技能的完整 SKILL.md。
+
+    Args:
+        name: 技能目录名，例如「技能优化」「文风与台词」。
+    """
+    try:
+        return skills_store.get_skill(name, root=SKILLS_DIR)["content"]
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+
+
+def list_skill_resources(name: str) -> str:
+    """列出一个技能目录里的参考资源文件（题材包、模板等）。
+
+    Args:
+        name: 技能目录名，例如「写作工程」。
+    """
+    try:
+        rows = skills_store.list_skill_resources(name, root=SKILLS_DIR)
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+    if not rows:
+        return f"技能「{name}」没有额外参考资源。"
+    return f"技能「{name}」的参考资源：\n" + "\n".join(f"- {r}" for r in rows)
+
+
+def read_skill_resource(name: str, path: str) -> str:
+    """读取技能目录里的参考资源（例如题材包、角色提示词、模板）。
+
+    先用 list_skill_resources 查看路径，再用本工具按需读取；不要整包全读。
+
+    Args:
+        name: 技能目录名，例如「写作工程」。
+        path: 技能目录内的相对路径，例如 references/题材包索引.md。
+    """
+    try:
+        return skills_store.read_skill_resource(name, path, root=SKILLS_DIR)
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+
+
+def write_skill(name: str, content: str) -> str:
+    """覆盖一个技能的 SKILL.md，旧版自动备份为 SKILL.md.bak。用于「技能优化」。
+
+    Args:
+        name: 已存在的技能目录名。
+        content: 完整的 SKILL.md 内容，必须以 frontmatter（---）开头。
+    """
+    try:
+        skills_store.update_skill(name, content, root=SKILLS_DIR)
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+    return f"已更新 skills/{name}/SKILL.md（旧版备份为 SKILL.md.bak）。"
+
+
+def create_skill(name: str, content: str) -> str:
+    """新增一个技能：在 skills/<name>/SKILL.md 创建文档（已存在会报错，不覆盖）。
+
+    Args:
+        name: 新的技能目录名，例如「人物塑造」。只允许目录名，不能带路径。
+        content: 完整的 SKILL.md 内容；有 frontmatter（---）最好，缺少时会自动补 name/description。
+    """
+    try:
+        skill = skills_store.create_skill(name, content, root=SKILLS_DIR)
+    except (ValueError, FileExistsError) as exc:
+        return str(exc)
+    return f"已创建 skills/{skill['name']}/SKILL.md。"
+
+
+def import_skill(content: str, name: str = "") -> str:
+    """从外部粘贴的文档导入一个技能：自动整理 frontmatter，写入 skills/<name>/SKILL.md。
+
+    用户把别处的 SKILL.md、提示词手册或方法论贴进来让你导入时使用。
+    如果目标技能已存在，会返回错误；此时先 read_skill 对比，再用 write_skill 合并/覆盖。
+
+    Args:
+        content: 要导入的完整技能文档（Markdown 或带 frontmatter 的 SKILL.md）。
+        name: 可选；目标技能目录名。留空时取 frontmatter 的 name 或第一个标题。
+    """
+    try:
+        skill = skills_store.import_skill(content, name, root=SKILLS_DIR)
+    except (ValueError, FileExistsError) as exc:
+        return str(exc)
+    return f"已导入技能「{skill['name']}」到 skills/{skill['name']}/SKILL.md。"
+
+
+def delete_skill(name: str) -> str:
+    """删除一个技能：把 skills/<name> 移入 skills/.trash 备份，之后可用 list_skills 确认。
+
+    只有用户明确要求删除某个技能时才调用。
+
+    Args:
+        name: 要删除的技能目录名。
+    """
+    try:
+        res = skills_store.delete_skill(name, root=SKILLS_DIR)
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+    return f"已删除技能「{res['name']}」，备份在 {res['archived']}。"
+
+
+def list_roles(include_disabled: bool = False) -> str:
+    """列出专职角色（职责摘要、阶段与主要工具）。切换角色前先用 read_role 读完整职责。
+
+    Args:
+        include_disabled: 是否包含已停用角色；通常留 False。
+    """
+    try:
+        rows = agent_assets.list_assets(agent_assets.ROLE_FOLDER)
+    except Exception as exc:  # noqa: BLE001
+        return f"读取角色失败：{exc}"
+    if not include_disabled:
+        rows = [r for r in rows if r.get("enabled", True)]
+    if not rows:
+        return "当前没有启用的专职角色（可在后台管理界面新建/启用）。"
+    lines = ["专职角色："]
+    for r in rows:
+        flag = "" if r.get("enabled", True) else "（已停用）"
+        lines.append(
+            f"- {r['name']}（{r.get('stage') or '通用'}）{flag}：{r.get('description') or ''}"
+        )
+        if r.get("tools"):
+            lines.append(f"  主要工具：{'、'.join(r['tools'])}")
+        if r.get("skills"):
+            lines.append(f"  参考技能：{'、'.join(r['skills'])}")
+    return "\n".join(lines)
+
+
+def read_role(name: str) -> str:
+    """读取一个专职角色的完整职责、工作方法、输入输出与边界。
+
+    Args:
+        name: 角色名，例如「审稿编辑」「正文写手」。
+    """
+    try:
+        role = agent_assets.get_asset(agent_assets.ROLE_FOLDER, name)
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+    flag = "" if role.get("enabled", True) else "\n（注意：该角色当前已停用）"
+    return f"{role['content'].strip()}{flag}"
+
+
+def list_tool_defs(include_disabled: bool = False) -> str:
+    """列出工具定义（内置执行器与自定义流程工具），可查看类别、启用状态与职责映射。
+
+    Args:
+        include_disabled: 是否包含已停用/已删除的工具定义；后台管理时用 True。
+    """
+    try:
+        configs = agent_assets.tool_configs()
+    except Exception as exc:  # noqa: BLE001
+        return f"读取工具定义失败：{exc}"
+    lines: list[str] = []
+    for name in sorted(configs):
+        c = configs[name]
+        if c.get("deleted"):
+            if include_disabled:
+                lines.append(f"- {name}（已删除/停用）")
+            continue
+        if not c.get("enabled") and not include_disabled:
+            continue
+        flag = "" if c.get("enabled") else "（已停用）"
+        kind = "内置" if c.get("kind") == "builtin" else "自定义流程"
+        lines.append(
+            f"- {name}｜{c.get('title') or name}｜{kind}｜{c.get('category') or '通用'}"
+            f"{flag}：{c.get('description') or ''}"
+        )
+    return "工具定义：\n" + ("\n".join(lines) if lines else "- 暂无")
+
+def read_tool_def(name: str) -> str:
+    """读取一个工具的完整说明与边界；自定义流程工具执行前必须先读本文。
+
+    Args:
+        name: 工具名，例如「story_pre_write」或自定义流程工具名。
+    """
+    try:
+        cfg = agent_assets.tool_config(name)
+    except Exception as exc:  # noqa: BLE001
+        return f"读取工具定义失败：{exc}"
+    if not cfg or cfg.get("deleted"):
+        return f"没有这个工具定义：{name}"
+    flag = "" if cfg.get("enabled") else "\n（注意：该工具当前已停用）"
+    roles = "、".join(cfg.get("roles") or []) or "—"
+    return (
+        f"【{cfg.get('title') or name}（{name}）】\n"
+        f"类型：{'内置执行器' if cfg.get('kind') == 'builtin' else '自定义流程（提示词模板，用现有内置工具执行）'}\n"
+        f"类别：{cfg.get('category') or '通用'}｜启用：{'是' if cfg.get('enabled') else '否'}｜适用角色：{roles}\n"
+        f"说明：{cfg.get('description') or ''}\n\n"
+        f"{cfg.get('body') or '（无补充说明）'}{flag}"
+    )
+
+
+def write_role(name: str, content: str) -> str:
+    """更新已有角色的 Markdown 配置（旧版自动备份为 .bak）。仅后台资产助手使用。
+
+    Args:
+        name: 已存在的角色名。
+        content: 完整角色文档，frontmatter 包含 name/title/description/stage/order/enabled/tools/skills。
+    """
+    try:
+        row = agent_assets.update_asset(agent_assets.ROLE_FOLDER, name, content)
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+    return f"已更新角色「{row['name']}」（旧版备份为 {row['path']}.bak）。"
+
+
+def create_role(name: str, content: str) -> str:
+    """新建一个专职角色。仅后台资产助手使用。
+
+    Args:
+        name: 新的角色名，不能带路径。
+        content: 完整角色文档；缺少 frontmatter 时会自动补全基本字段。
+    """
+    try:
+        row = agent_assets.create_asset(agent_assets.ROLE_FOLDER, name, content)
+    except (ValueError, FileExistsError) as exc:
+        return str(exc)
+    return f"已创建角色「{row['name']}」：{row['path']}"
+
+
+def delete_role(name: str) -> str:
+    """删除一个专职角色，移入 .trash 备份。只有用户明确要求删除时才调用。
+
+    Args:
+        name: 要删除的角色名。
+    """
+    try:
+        res = agent_assets.delete_asset(agent_assets.ROLE_FOLDER, name)
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+    return f"已删除角色「{res['name']}」，备份在 {res['archived']}。"
+
+
+def write_tool_def(name: str, content: str) -> str:
+    """更新已有工具定义（旧版自动备份）。内置工具可改说明/启用/适用角色；自定义流程工具可改流程正文。
+
+    Args:
+        name: 已存在的工具名。
+        content: 完整工具卡片 Markdown（frontmatter + 说明/流程）。
+    """
+    try:
+        row = agent_assets.update_asset(agent_assets.TOOL_FOLDER, name, content)
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+    return f"已更新工具定义「{row['name']}」（旧版备份为 {row['path']}.bak）。"
+
+
+def create_tool_def(name: str, content: str) -> str:
+    """新建一个自定义流程工具（提示词模板，由现有内置工具执行，不运行任意代码）。仅后台资产助手使用。
+
+    Args:
+        name: 新的工具名（英文 snake_case 更清晰，不能与现有工具重名）。
+        content: 完整工具卡片 Markdown；frontmatter 可写 title/description/category/roles，正文写可执行流程与输出格式。
+    """
+    try:
+        row = agent_assets.create_asset(agent_assets.TOOL_FOLDER, name, content)
+    except (ValueError, FileExistsError) as exc:
+        return str(exc)
+    return f"已创建工具定义「{row['name']}」：{row['path']}"
+
+
+def delete_tool_def(name: str) -> str:
+    """删除一个工具定义；内置工具会被停用并移入 .trash 备份。只有用户明确要求时才调用。
+
+    Args:
+        name: 要删除的工具名。
+    """
+    try:
+        res = agent_assets.delete_asset(agent_assets.TOOL_FOLDER, name)
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+    return f"已删除工具定义「{res['name']}」，备份在 {res['archived']}。"
+
+
+def editor_review(target: str = "auto", chapter: int = 0, text: str = "", focus: str = "") -> str:
+    """审稿编辑规则体检：对中间稿（大纲/细纲/人设/开篇方案）或最终章节生成审稿底稿。
+
+    返回规则证据、问题清单和人工审稿清单；审稿编辑需要结合内容再给专业判断，不要只复述结果。
+    默认只出意见不改稿；作者明确要求修改时再用 propose_edit。
+
+    Args:
+        target: auto=当前打开文件（无则最新章节）；chapter=按章节号/最新章；outline=构思细纲；selection=选中内容。
+        chapter: 章节号（从 1 开始）；0 表示当前/最新。
+        text: 可选，直接审阅给定文字（中间稿或章节）。
+        focus: 可选，审稿重点，例如「前三章留存」「签约推审」「细纲可执行性」。
+    """
+    ctx = current_context()
+    resolved = review_module.resolve_review_input(
+        ctx, target=target, chapter=chapter, text=text
+    )
+    if not resolved.get("ok"):
+        return resolved.get("error") or "没有可审阅的内容。"
+    report = review_module.review_text(
+        resolved["text"],
+        chapter=int(resolved.get("chapter") or 0),
+        focus=focus,
+        rules=str(ctx.get("rules") or ""),
+        kind=resolved.get("kind") or "auto",
+    )
+    report["scope"] = resolved.get("scope") or report.get("scope") or ""
+    return review_module.format_review(report, guidance=True)
+
+
+def web_search(query: str, limit: int = 5) -> str:
+    """联网搜索时效性信息：平台规则、榜单、新闻、新词、可查证的事实。
+
+    只用于需要实时信息的场景，不要用它查剧情、设定或人物关系（那些用 search_book）。
+    返回结果必须带链接；没有配置搜索服务时要明确告诉作者信息可能过时。
+
+    Args:
+        query: 搜索词，尽量具体。
+        limit: 返回条数，1-8。
+    """
+    from . import websearch
+
+    settings = websearch.resolve_search()
+    if not settings.enabled:
+        return (
+            "没有配置联网搜索服务。配置 NOVELBUDDY_SEARCH_PROVIDER"
+            "（tavily / bocha / serper）和 NOVELBUDDY_SEARCH_API_KEY 后可用；"
+            "在此之前请明确告诉作者这条信息可能过时。"
+        )
+    try:
+        results = websearch.search(query, max(1, min(8, limit)))
+    except Exception as exc:  # noqa: BLE001 - surface any provider failure
+        return f"联网搜索失败：{exc}"
+    if not results:
+        return f"没有搜到「{query}」的结果。"
+    lines = [f"联网搜索「{query}」命中 {len(results)} 条（引用时必须给出链接）："]
+    for i, item in enumerate(results, 1):
+        date = f"（{item['date']}）" if item.get("date") else ""
+        lines.append(
+            f"{i}. {item['title']}{date}\n   {item['url']}\n   {item['snippet']}"
+        )
+    return "\n".join(lines)
+
+
+def search_book(query: str, limit: int = 20) -> str:
+    """在本书正文中全文检索，返回命中的章节、片段和字符位置。
+
+    用户问“这个角色上次出场在哪章”“这个伏笔埋在哪里”时调用，不要凭印象回答。
+
+    Args:
+        query: 要找的文字，例如人名、物品名、台词片段。
+        limit: 最多返回多少条，1-50。
+    """
+    from . import search as search_module
+
+    ctx = current_context()
+    limit = max(1, min(50, limit))
+    files = ctx.get("files") or {}
+    if files:
+        rows = [
+            (p, p.split("/", 1)[1].rsplit(".md", 1)[0], files[p])
+            for p in _chapter_file_paths(files)
+        ]
+        results = search_module.search_files(rows, query, limit)
+        if not results:
+            return f"全书没有找到「{query}」。"
+        lines = [f"全书命中 {len(results)} 处："]
+        for i, r in enumerate(results, 1):
+            lines.append(
+                f"{i}. 【{r['chapter_title']}】…{r['snippet']}…"
+                f"（{r['path']} 位置 {r['position']}）"
+            )
+        return "\n".join(lines)
+
+    results = search_module.search_text(ctx.get("draft") or "", query, limit)
+    if not results:
+        return f"全书没有找到「{query}」。"
+    lines = [f"全书命中 {len(results)} 处："]
+    for i, r in enumerate(results, 1):
+        lines.append(
+            f"{i}. 【{r['chapter_title']}】…{r['snippet']}…（字符位置 {r['position']}）"
+        )
+    return "\n".join(lines)
+
+
+def consistency_check() -> str:
+    """检查全书的一致性隐患：章节序号、标题格式、标点混用、超长段落、本书禁用词。
+
+    交付或改稿前调用一次，把问题清单给作者；不要替代真正的阅读判断。
+    """
+    from . import lint as lint_module
+
+    ctx = current_context()
+    files = ctx.get("files") or {}
+    if files:
+        joined = "\n\n".join(files[p].strip("\n") for p in _chapter_file_paths(files))
+        issues = lint_module.lint_text(joined, ctx.get("rules") or "")
+    else:
+        issues = lint_module.lint_text(ctx.get("draft") or "", ctx.get("rules") or "")
+    if not issues:
+        return "没有发现机械性一致性问题。"
+    lines = [f"发现 {len(issues)} 个问题："]
+    for i, it in enumerate(issues, 1):
+        lines.append(f"{i}. [{it['level']}] {it['title']}（{it['chapter']}）建议：{it['advice']}")
+    return "\n".join(lines)
+
+
+def _story_guard_label(status: str) -> str:
+    return {"ok": "通过", "warn": "有提醒", "block": "阻断"}.get(status, status or "未知")
+
+
+def story_pre_write(chapter: int = 0) -> str:
+    """写作工程写前检查：章节细纲是否齐全、追踪是否异常、上一章是否入账、伏笔是否到期、角色快照是否完整。
+
+    写新章、续写、补细纲或大改章节前必须调用；若返回「阻断」，不要动笔，先告诉作者缺什么并补齐。
+
+    Args:
+        chapter: 目标章节号（从 1 开始）。留 0 表示自动：当前打开的是章节文件就用它，否则取下一章。
+    """
+    ctx = current_context()
+    novel_id = str(ctx.get("novel_id") or "")
+    if not novel_id:
+        return "当前对话没有关联作品，无法做写前检查（先在左侧选择一部「我的作品」）。"
+    target = int(chapter or 0)
+    if target <= 0:
+        path = str(ctx.get("path") or "")
+        if path.startswith("章节/"):
+            title = path.split("/", 1)[1].rsplit(".md", 1)[0]
+            target = workspace_module.chapter_number(title) or 0
+    try:
+        report = story_state.pre_write_check(
+            novel_id, chapter=target or None, files=ctx.get("files") or None
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"写前检查失败：{exc}"
+    lines = [
+        f"写前检查：目标第{report['chapter']}章 · {_story_guard_label(report['status'])}"
+    ]
+    if report["blocking"]:
+        lines.append("阻断项（先解决，不要开始写正文）：")
+        lines.extend(f"- {x}" for x in report["blocking"])
+    if report["warnings"]:
+        lines.append("提醒：")
+        lines.extend(f"- {x}" for x in report["warnings"])
+    if report["suggestions"]:
+        lines.append("建议：")
+        lines.extend(f"- {x}" for x in report["suggestions"])
+    if report.get("outline_coverage"):
+        lines.append(
+            "已有细纲章节："
+            + "、".join(str(n) for n in report["outline_coverage"])
+        )
+    lines.append("")
+    lines.append("续写状态卡（追踪/上下文.md）：")
+    lines.append(report.get("status_card") or "（尚无追踪状态）")
+    return "\n".join(lines)
+
+
+def story_post_check(chapter: int = 0, text: str = "") -> str:
+    """写作工程写后体检：扫描半截断章、引号不配对、大纲词漏入正文、提示语/AI 腔、段落过于工整等。
+
+    写完或改完一章后调用；有阻断项先修正再交付。传 text 可检查任意稿件；不传则读取指定章节或最新一章。
+
+    Args:
+        chapter: 章节号（从 1 开始）；0 表示最新一章（给定 text 时可忽略）。
+        text: 可选，要检查的章节正文；留空时从工作区读取。
+    """
+    ctx = current_context()
+    novel_id = str(ctx.get("novel_id") or "")
+    ch = int(chapter or 0)
+    if novel_id:
+        try:
+            report = story_state.post_write_check(
+                novel_id, chapter=ch or None,
+                text=text or None, files=ctx.get("files") or None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"写后体检失败：{exc}"
+    else:
+        if not (text or ctx.get("draft")):
+            return "当前没有可检查的章节正文或关联作品。"
+        report = story_state.check_chapter_text(text or ctx.get("draft") or "", chapter=ch)
+    lines = [
+        f"写后体检：第{report.get('chapter') or ch or '?'}章 · "
+        f"{_story_guard_label(report['status'])}"
+    ]
+    if not report["issues"]:
+        lines.append("没有发现半截断章、大纲词漏入或明显 AI 腔问题。")
+    for issue in report["issues"][:12]:
+        severity = "阻断" if issue["severity"] == "block" else "提醒"
+        snippet = f"（{issue['snippet']}）" if issue.get("snippet") else ""
+        lines.append(
+            f"- [{severity}] {issue['title']}：{issue['advice']}{snippet}"
+        )
+    stats = report.get("stats") or {}
+    if stats:
+        lines.append(
+            f"统计：{stats.get('chars', 0)} 字，{stats.get('paragraphs', 0)} 段，"
+            f"对话占比 {stats.get('dialogue_ratio', 0)}。"
+        )
+    return "\n".join(lines)
+
+
+def update_story_tracking(chapter: int, summary: str, changes_json: str = "") -> str:
+    """提交一章的追踪事务：更新 追踪/追踪状态.json 并自动生成上下文/伏笔/角色状态/作者真相/读者已知。
+
+    写完或改完一章后调用；不要手改 追踪/上下文.md 等自动生成的派生文件。
+    changes_json 是可选 JSON 对象，支持字段：
+    result（一句话结果）、character_changes、foreshadow_changes、timeline_events、
+    constraints、retired_constraints、next_chapter_commitments、context（position/long_term_constraints/
+    active_character_names/continuity_risks）、character_snapshots。
+    伏笔变更格式：{"action":"upsert","id":"F001","summary":"...","planted_chapter":1,
+    "planned_resolution_chapter":5,"status":"已埋","importance":"中"}。
+    时间线变更格式：{"action":"upsert","id":"E001","chapter":1,"story_time":"...",
+    "objective_fact":"...","reader_knowledge":"...","reveal_status":"未揭示|部分揭示|已揭示",
+    "reveal_chapter":null,"characters":["角色名"]}。
+
+    Args:
+        chapter: 章节号（从 1 开始）。
+        summary: 本章 300-500 字摘要，写清发生了什么、留下什么后果、谁还不知道/误会什么。
+        changes_json: 可选的 JSON 字符串，省略表示只更新章节摘要。
+    """
+    import json as _json
+
+    ctx = current_context()
+    novel_id = str(ctx.get("novel_id") or "")
+    if not novel_id:
+        return "当前对话没有关联作品，无法更新追踪。先选择一部「我的作品」。"
+    changes: dict[str, Any] = {}
+    if (changes_json or "").strip():
+        try:
+            parsed = _json.loads(changes_json)
+        except ValueError as exc:
+            return f"changes_json 不是合法 JSON：{exc}"
+        if not isinstance(parsed, dict):
+            return "changes_json 必须是一个 JSON 对象。"
+        changes = parsed
+    try:
+        res = story_state.update_tracking(novel_id, int(chapter), summary, changes)
+    except (ValueError, TypeError) as exc:
+        return f"更新追踪失败：{exc}"
+    try:
+        snap = workspace_module.snapshot(novel_id)
+        files = ctx.setdefault("files", {})
+        for path in [p for p in files if p.startswith("追踪/")]:
+            files.pop(path, None)
+        for path, text in snap.items():
+            if path.startswith("追踪/"):
+                files[path] = text
+    except Exception:
+        pass
+    lines = [
+        f"已更新追踪：第{res['chapter']}章（last_chapter={res['last_chapter']}）",
+        f"写入 {res['tracking_path']}，并刷新：{'、'.join(res['derived_files'])}",
+    ]
+    open_f = res.get("active_foreshadow") or []
+    if open_f:
+        lines.append("活跃伏笔：")
+        for f in open_f[:8]:
+            planned = f.get("planned_resolution_chapter")
+            lines.append(
+                f"- {f.get('id')} {f.get('summary') or ''}（状态：{f.get('status')}；"
+                f"计划回收：{('第' + str(planned) + '章') if planned else '未定'}）"
+            )
+    commits = res.get("next_chapter_commitments") or []
+    if commits:
+        lines.append("下一章承诺：" + "；".join(commits))
+    if not changes:
+        lines.append("提示：还没记录伏笔/时间线/角色状态变化；若本章有变化，请补传 changes_json。")
+    return "\n".join(lines)
+
+
+def batch_replace(find_text: str, replace_text: str = "", chapters: str = "") -> str:
+    """在全书或指定章节批量替换文字（改名、统一称谓、删口头禅），以改稿提案提交。
+
+    大范围替换用它，不要逐章调用 propose_edit。
+
+    Args:
+        find_text: 要替换的原文，精确匹配。
+        replace_text: 替换成什么。留空表示删除。
+        chapters: 逗号分隔的章节序号（来自 list_chapters），留空表示全书。
+    """
+    ctx = current_context()
+    if not (find_text or ""):
+        return "find_text 不能为空。"
+    indices: list[int] = []
+    for part in (chapters or "").replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            indices.append(int(part))
+        except ValueError:
+            return "chapters 只能是逗号分隔的章节序号，例如 \"0,2\"。"
+
+    files = ctx.get("files") or {}
+    if files:
+        changes = []
+        for i, path in enumerate(_chapter_file_paths(files)):
+            if indices and i not in indices:
+                continue
+            new_text, count = editops.batch_replace(
+                files[path], find_text, replace_text, None
+            )
+            if count:
+                changes.append({
+                    "path": path,
+                    "old_text": files[path],
+                    "new_text": new_text,
+                    "count": count,
+                })
+        if not changes:
+            return f"全书没有找到「{find_text}」，未产生改动。"
+        edit = _batch_proposal(
+            changes, f"批量替换：{find_text} → {replace_text or '（删除）'}"
+        )
+        return _queue_edit(ctx, edit, f"批量替换「{find_text}」")
+
+    draft = ctx.get("draft") or ""
+    if not draft.strip():
+        return "编辑器里还没有正文。"
+    new_text, count = editops.batch_replace(draft, find_text, replace_text, indices)
+    if count == 0:
+        return f"全书没有找到「{find_text}」，未产生改动。"
+    edit = build_edit(
+        draft, new_text, "draft",
+        f"批量替换：{find_text} → {replace_text or '（删除）'}（{count} 处）",
+        range_start=0, range_end=len(draft),
+    )
+    if edit is None:
+        return "没有产生改动。"
+    return _queue_edit(ctx, edit, f"批量替换「{find_text}」")
 
 
 def plot_outline(seed: str, genre: str = "", chapters: int = 8) -> str:
@@ -248,16 +1463,21 @@ def save_inspiration(title: str, content: str, tags: str = "") -> str:
 
 
 def kb_overview() -> str:
-    """查看网文知识库的规模、收录作品和各类型爽点分布。"""
+    """查看知识库的规模、收录作品，以及桥段卡/故事卡/人设卡的分布。"""
     s = retrieve.stats()
-    if s["beats"] == 0:
+    if s["cards"] == 0:
         return "知识库还是空的。请先在左侧「知识库」里导入 txt 全文并拆书。"
     with db.db() as conn:
         novels = conn.execute(
             "SELECT title, author, word_count FROM novels WHERE kind='kb' ORDER BY updated_at DESC"
         ).fetchall()
-    lines = [f"知识库：{s['novels']} 部作品，{s['beats']} 张爽点卡，{s['scenes']} 个场景。"]
-    lines.append("类型分布：" + "、".join(f"{t['name']}×{t['count']}" for t in s["types"]))
+    lines = [
+        f"知识库：{s['novels']} 部作品，{s['cards']} 张卡片"
+        f"（桥段卡 {s['beats']}、故事卡 {s['stories']}、人设卡 {s['characters']}），"
+        f"{s['scenes']} 个场景，平均质量 {s['avg_quality']}。"
+    ]
+    if s["types"]:
+        lines.append("桥段类型分布：" + "、".join(f"{t['name']}×{t['count']}" for t in s["types"]))
     lines.append("收录作品：")
     for n in novels:
         lines.append(f"- 《{n['title']}》{n['author'] or ''}（{n['word_count']} 字）")
@@ -265,20 +1485,102 @@ def kb_overview() -> str:
 
 
 KB_TOOLS = [search_beats, read_beat, kb_overview, list_beat_types]
-WRITING_TOOLS = [analyze_draft, plot_outline, save_inspiration]
+WRITING_TOOLS = [
+    analyze_draft, read_draft, list_chapters, read_chapter,
+    list_files, read_file, workspace_status, recall,
+    list_skills, read_skill, list_skill_resources, read_skill_resource, write_skill,
+    list_roles, read_role, list_tool_defs, read_tool_def,
+    search_book, consistency_check, web_search, plot_outline,
+    story_pre_write, story_post_check, update_story_tracking, editor_review,
+    propose_edit, write_file, create_file, delete_file,
+    add_chapter, delete_chapter, batch_replace, save_inspiration,
+]
+
+
+_UNSET = object()
+
+
+def _function_tool(fn, cfg=_UNSET):
+    from agentscope.tool import FunctionTool
+
+    if cfg is _UNSET:
+        try:
+            cfg = agent_assets.tool_config(fn.__name__)
+        except Exception:  # noqa: BLE001 - asset config must never break tools
+            cfg = None
+    description = None
+    if cfg and cfg.get("description") and not cfg.get("deleted"):
+        description = cfg["description"]
+    readonly = {search_beats, read_beat, list_beat_types, analyze_draft,
+                read_draft, list_chapters, read_chapter, list_files, read_file,
+                workspace_status, recall, list_skills, read_skill,
+                list_skill_resources, read_skill_resource, web_search,
+                list_roles, read_role, list_tool_defs, read_tool_def,
+                search_book, consistency_check, plot_outline,
+                story_pre_write, story_post_check, editor_review, kb_overview}
+    return FunctionTool(
+        func=fn,
+        permission=ALLOW,
+        description=description,
+        is_read_only=(fn in readonly),
+    )
+
+
+def _tool_configs() -> dict[str, dict[str, Any]]:
+    try:
+        return agent_assets.tool_configs()
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def make_toolkit(*, include_kb: bool) -> Toolkit:
     tools = KB_TOOLS + WRITING_TOOLS if include_kb else WRITING_TOOLS + [list_beat_types]
+    configs = _tool_configs()
     functions = []
-    from agentscope.tool import FunctionTool
-
-    readonly = {search_beats, read_beat, list_beat_types, analyze_draft,
-                plot_outline, kb_overview}
     for fn in tools:
-        functions.append(
-            FunctionTool(func=fn, permission=ALLOW, is_read_only=(fn in readonly))
-        )
+        cfg = configs.get(fn.__name__)
+        if cfg and (cfg.get("deleted") or not cfg.get("enabled")):
+            continue
+        functions.append(_function_tool(fn, cfg))
+    loaders = []
+    if SKILLS_DIR.exists():
+        loaders.append(LocalSkillLoader(str(SKILLS_DIR), scan_subdir=True))
+    return Toolkit(tools=functions, skills_or_loaders=loaders)
+
+
+def _admin_skill_tools():
+    return [
+        list_skills, read_skill, list_skill_resources, read_skill_resource,
+        write_skill, create_skill, import_skill, delete_skill,
+    ]
+
+
+def _admin_asset_tools():
+    return [
+        list_roles, read_role, write_role, create_role, delete_role,
+        list_tool_defs, read_tool_def, write_tool_def, create_tool_def, delete_tool_def,
+    ]
+
+
+def make_skill_admin_toolkit() -> Toolkit:
+    """Toolkit for the admin-console agent that manages skills/ documents."""
+    configs = _tool_configs()
+    functions = [
+        _function_tool(fn, configs.get(fn.__name__)) for fn in _admin_skill_tools()
+    ]
+    loaders = []
+    if SKILLS_DIR.exists():
+        loaders.append(LocalSkillLoader(str(SKILLS_DIR), scan_subdir=True))
+    return Toolkit(tools=functions, skills_or_loaders=loaders)
+
+
+def make_asset_admin_toolkit() -> Toolkit:
+    """Toolkit for the unified admin agent managing skills, roles and tools."""
+    configs = _tool_configs()
+    functions = [
+        _function_tool(fn, configs.get(fn.__name__))
+        for fn in (_admin_skill_tools() + _admin_asset_tools())
+    ]
     loaders = []
     if SKILLS_DIR.exists():
         loaders.append(LocalSkillLoader(str(SKILLS_DIR), scan_subdir=True))

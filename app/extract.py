@@ -9,21 +9,37 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import re
+import warnings
 from typing import Any, Callable
 
-from . import db, llm
+try:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        import jieba.posseg as pseg
+    _HAS_POSSEG = True
+except Exception:  # pragma: no cover - optional dependency
+    pseg = None
+    _HAS_POSSEG = False
+
+from . import db, embedding, extract_state, llm, usage
 from .taxonomy import (
     BEAT_TYPES,
     BY_KEY,
     REACTION_CUES,
+    ROLE_GUIDE,
     SUPPRESS_CUES,
+    card_kind_name,
     prompt_catalog,
+    resolve_role,
     resolve_type,
     type_name,
 )
 from .textproc import (
+    cosine,
     extract_entities,
     fts_text,
     local_embedding,
@@ -31,12 +47,39 @@ from .textproc import (
     split_scenes,
     split_sentences,
     truncate,
+    unpack_vector,
     word_count,
 )
 
 EMBED_MODEL = "local-hash-384"
 
+# Quality-first: a knowledge base is a curated library, not a dump of every
+# scene that contained a keyword. These numbers are deliberately strict.
+TROPE_MIN_QUALITY = 52.0
+STORY_MIN_QUALITY = 52.0
+CHARACTER_MIN_QUALITY = 48.0
+MIN_TROPE_CARDS = 8
+MAX_TROPE_CARDS = 40
+ARC_CHAR_TARGET = 18000
+MAX_STORY_CARDS = 12
+MAX_CHARACTER_CARDS = 4
+
 Progress = Callable[[float, str], None] | None
+
+
+class ExtractionCancelled(Exception):
+    """The user asked to stop; completed chapters stay in the checkpoint."""
+
+
+class ExtractionPaused(Exception):
+    """A model call failed after retries; the checkpoint can be resumed."""
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
 
 
 def _count_cues(text: str, cues: list[str]) -> tuple[int, list[str]]:
@@ -45,30 +88,103 @@ def _count_cues(text: str, cues: list[str]) -> tuple[int, list[str]]:
     return count, hits
 
 
-def _golden_sentence(sentences: list[str], type_cues: list[str]) -> str:
-    best, best_score = "", -1.0
-    for s in sentences:
-        if not (6 <= len(s.strip()) <= 120):
+ACTION_VERBS = (
+    "抬手", "抬起", "出手", "一剑", "一拳", "一掌", "拔剑", "亮出", "取出", "拿出",
+    "递出", "递给", "一递", "反问", "开口", "冷笑", "沉声", "动手", "爆发", "爆射",
+    "闪过", "剑鸣", "一震", "裂开", "跪地", "跪在", "求饶", "破境",
+    "突破", "晋级", "收网", "掀桌", "一巴掌", "一挑", "滑开", "放在",
+)
+
+
+RESULT_CUES = (
+    "突破", "晋级", "破境", "修为", "炼气", "筑基", "金丹", "元婴", "化神",
+    "实力暴涨", "获得", "到手", "传承", "觉醒", "绑定", "认主", "心动",
+    "告白", "喜欢", "停下", "睁开眼", "缓缓", "终于",
+)
+
+
+def _loop_index(sentences: list[str], key: str = "") -> int | None:
+    """The visible aftermath that confirms a beat actually landed."""
+    best_i, best_score = None, 0.0
+    n = max(1, len(sentences))
+    for i, raw in enumerate(sentences):
+        clean = _clean_sentence(raw)
+        if not (4 <= len(clean) <= 120):
             continue
-        score = 0.0
-        for cues, weight in (
-            (type_cues, 1.2),
-            (REACTION_CUES, 0.8),
-            (SUPPRESS_CUES, 0.7),
-        ):
-            count, _ = _count_cues(s, cues)
-            score += count * weight
-        if "！" in s or "!" in s:
-            score += 0.6
-        if "？" in s or "?" in s:
-            score += 0.3
-        # Mild preference for sentences that sit in the middle of a scene.
-        score += min(len(s), 60) / 200
+        count, _ = _count_cues(clean, REACTION_CUES)
+        if count == 0:
+            continue
+        # Prefer the reaction closest to the scene climax, not the first gasp.
+        score = count + (0.5 if "！" in clean else 0) + (i / n) * 0.8
         if score > best_score:
-            best, best_score = s.strip(), score
-    if not best and sentences:
-        best = max(sentences, key=len).strip()
-    return best
+            best_i, best_score = i, score
+    if best_i is not None:
+        return best_i
+
+    # Growth / acquisition / romance beats close on the state change itself.
+    if key in ("level_up", "treasure", "cheat", "romance"):
+        for i in range(len(sentences) - 1, -1, -1):
+            clean = _clean_sentence(sentences[i])
+            if 4 <= len(clean) <= 120 and any(c in clean for c in RESULT_CUES):
+                return i
+    return None
+
+
+def _release_index(
+    sentences: list[str],
+    loop_idx: int,
+    key: str,
+    type_cues: list[str],
+) -> int | None:
+    """The action that flips the situation, before the visible aftermath."""
+    release_cues = tuple(dict.fromkeys([*type_cues, *STRONG_CUES.get(key, ())]))
+    best_i, best_score = None, 0.0
+    for i, raw in enumerate(sentences[:loop_idx]):
+        clean = _clean_sentence(raw)
+        if not (4 <= len(clean) <= 120):
+            continue
+        rel, _ = _count_cues(clean, release_cues)
+        sup, _ = _count_cues(clean, SUPPRESS_CUES)
+        act = sum(1 for v in ACTION_VERBS if v in clean)
+        dialogue = -0.8 if ("你" in clean or "我" in clean) else 0.0
+        score = rel * 2.0 + act * 1.2 - sup * 1.6 + dialogue
+        if score > best_score:
+            best_i, best_score = i, score
+    if best_i is not None:
+        return best_i
+    # Growth / acquisition beats can close on the state change itself.
+    if key in ("level_up", "treasure", "cheat", "romance"):
+        return loop_idx
+    # Otherwise fall back to the nearest concrete action before the reaction.
+    for i in range(loop_idx - 1, -1, -1):
+        clean = _clean_sentence(sentences[i])
+        if any(v in clean for v in ACTION_VERBS):
+            return i
+    return loop_idx
+
+
+def _hook_index(sentences: list[str], release_idx: int) -> int | None:
+    """The setup that creates the emotional debt for this release."""
+    for i in range(release_idx - 1, -1, -1):
+        clean = _clean_sentence(sentences[i])
+        if 4 <= len(clean) <= 120 and _count_cues(clean, SUPPRESS_CUES)[0] > 0:
+            return i
+    for i in range(0, release_idx):
+        clean = _clean_sentence(sentences[i])
+        if 6 <= len(clean) <= 100:
+            return i
+    return None
+
+
+def _readable_summary(hook: str, release: str, loop: str) -> str:
+    parts: list[str] = []
+    for raw in (hook, release, loop):
+        clean = _clean_sentence(raw)
+        if clean and clean not in parts:
+            parts.append(clean)
+    if len(parts) < 2:
+        return ""
+    return truncate("；".join(parts), 200)
 
 
 def _excerpt_around(scene: str, sentence: str, limit: int = 260) -> str:
@@ -199,22 +315,53 @@ def _title_phrase(sentences: list[str], key: str, entities: list[str]) -> str:
     return best
 
 
-def _summary_for(sentences: list[str], golden: str) -> str:
-    try:
-        idx = sentences.index(golden)
-    except ValueError:
-        idx = 0
-    parts: list[str] = []
-    if idx > 0:
-        prev = _clean_sentence(sentences[idx - 1])
-        if 6 <= len(prev) <= 60:
-            parts.append(prev)
-    parts.append(golden)
-    if idx + 1 < len(sentences):
-        nxt = _clean_sentence(sentences[idx + 1])
-        if 6 <= len(nxt) <= 50 and _count_cues(nxt, REACTION_CUES)[0] > 0:
-            parts.append(nxt)
-    return truncate("".join(parts), 150)
+def _rule_trope_payload(hook: str, release: str, loop: str) -> dict[str, str]:
+    """Fill the 桥段卡 skeleton as far as rules honestly can.
+
+    hook / release / loop are observable in the text; conflict is left empty
+    for the model layer because inferring it from cues alone would be guesswork.
+    """
+    return {
+        "hook": truncate(hook, 120),
+        "conflict": "",
+        "release": truncate(release, 120),
+        "loop": truncate(loop, 120),
+    }
+
+
+def _trope_quality(
+    beat: dict[str, Any],
+    *,
+    score: float,
+    suppress_count: int,
+    reaction_count: int,
+    source: str,
+) -> float:
+    """Deterministic 0-100 quality score for one 桥段卡.
+
+    A card is valuable only if it has a real emotional setup, a release and a
+    visible aftermath. Missing any leg costs it points; shared nouns don't save it.
+    """
+    payload = beat.get("payload") or {}
+    q = min(max(score, 0.0), 8.0) / 8.0 * 32
+    q += min(max(int(beat.get("intensity") or 1), 1), 5) / 5 * 16
+    if suppress_count and reaction_count:
+        q += 12
+    elif suppress_count or reaction_count:
+        q += 5
+    q += sum(4 for field in ("hook", "conflict", "release", "loop") if payload.get(field))
+    summary = beat.get("summary") or ""
+    q += 8 if len(summary) >= 40 else (4 if summary else 0)
+    title = beat.get("title") or ""
+    if title and len(title) >= 6 and type_name(beat.get("type", "")) not in title[:4]:
+        q += 8
+    elif title:
+        q += 3
+    if len(beat.get("excerpt") or "") >= 60:
+        q += 6
+    if source == "llm":
+        q += 8
+    return round(min(100.0, q), 1)
 
 
 def detect_rule_beats(
@@ -268,6 +415,10 @@ def detect_rule_beats(
             score += 0.4 if _has(scene, ("血", "死", "杀")) else 0.0
         elif key == "reveal":
             score = count * 1.1 + reaction_count * 0.35 + suppress_count * 0.3
+            if _has(scene, ("少主", "拜见", "真实身份", "继承人", "传人", "本座", "马甲", "家主")):
+                # Specific identity evidence beats a generic face-slap read of
+                # the same scene (e.g. an ally kneeling in recognition).
+                score += 2.4
         elif key == "recruit":
             score = count * 1.2
         elif key == "revenge":
@@ -324,7 +475,27 @@ def detect_rule_beats(
         type_cues = list(meta["cues"]) + (
             REACTION_CUES if key in ("face_slap", "awe", "flex") else []
         )
-        golden = _golden_sentence(sentences, type_cues)
+        loop_i = _loop_index(sentences, key)
+        if loop_i is None:
+            continue
+        release_i = _release_index(sentences, loop_i, key, type_cues)
+        if release_i is None:
+            continue
+        release = _clean_sentence(sentences[release_i])
+        loop = _clean_sentence(sentences[loop_i])
+        if (
+            release_i == loop_i
+            and not any(v in loop for v in ACTION_VERBS)
+            and key not in ("level_up", "treasure", "cheat", "romance")
+        ):
+            # A reaction without a visible action is an incomplete beat.
+            continue
+        hook_i = _hook_index(sentences, release_i)
+        hook = _clean_sentence(sentences[hook_i]) if hook_i is not None else ""
+        summary = _readable_summary(hook, release, loop)
+        if not summary:
+            continue
+
         entities = extract_entities(scene)
         phrase = _title_phrase(sentences, key, entities)
         title = f"{meta['name']}·{phrase}" if phrase else meta["name"]
@@ -336,19 +507,28 @@ def detect_rule_beats(
             if scene_count else (1.0 if is_chapter_end else 0.5)
         )
 
-        beats.append({
+        beat = {
             "type": key,
             "title": truncate(title, 30),
-            "summary": _summary_for(sentences, golden),
+            "summary": summary,
             "mechanism": meta["mechanism"],
             "template": meta["template"],
-            "excerpt": _excerpt_around(scene, golden),
+            "excerpt": _excerpt_around(scene, sentences[release_i], 320),
             "tags": tags,
             "intensity": intensity,
             "position": position,
             "score": round(score, 2),
             "source": "rule",
-        })
+            "payload": _rule_trope_payload(hook, release, loop),
+        }
+        beat["quality"] = _trope_quality(
+            beat,
+            score=score,
+            suppress_count=suppress_count,
+            reaction_count=reaction_count,
+            source="rule",
+        )
+        beats.append(beat)
     return beats
 
 
@@ -357,36 +537,64 @@ def detect_rule_beats(
 # --------------------------------------------------------------------------
 
 SYSTEM_PROMPT = (
-    "你是资深网文编辑，擅长把情节拆成可复用的爽点结构。"
+    "你是资深网文编辑，擅长把章节拆成可复用的桥段卡。"
     "你只输出严格合法的 JSON，不输出解释。"
 )
 
 
-def build_prompt(novel_title: str, chapter_title: str, scenes: list[dict[str, Any]]) -> str:
+def build_prompt(
+    novel_title: str,
+    chapter_title: str,
+    scenes: list[dict[str, Any]],
+    role_map: dict[str, str] | None = None,
+) -> str:
     blocks = []
     for s in scenes:
         blocks.append(f"【场景 {s['index']}】\n{s['text'][:1400]}")
-    return f"""拆解小说《{novel_title}》{chapter_title} 中的爽点。
+    mapping = "、".join(
+        f"{name}→{role}" for name, role in (role_map or {}).items()
+    ) or "（未识别，按人物功能自行代称）"
+    return f"""从《{novel_title}》{chapter_title} 中挑选真正可复用的“桥段卡”。
 
-爽点类型（type 只能取 key）：
+桥段卡 = 网文叙事里最小的戏剧单元：1-3 章内完成一次「情绪蓄力—阈值突破—快感释放」。
+它不负责完整生命周期，只负责让读者觉得“这一章爽”。
+
+角色映射（正文一律用角色代称，不得出现真实人名）：
+{mapping}
+
+类型（type 只能取 key）：
 {prompt_catalog()}
 
-对每个场景识别 0-2 个最突出的爽点，输出 JSON 数组，元素字段：
-- scene_index: 整数，对应上面的场景序号
+收录标准（必须同时满足，宁缺毋滥）：
+1. 完整：有明确的情绪债（被轻视/压制/危机）、一次可见的反转/亮底牌、以及反转之后围观者或局势的变化。三者缺一不可。
+2. 已兑现：如果场面停在“强光闪过”“就在这时”“忽然……”这种悬念处，还没有写出结果或反应，不要输出——那是钩子，不是完整桥段。
+3. 可识别：能写成“压制 → 反转 → 反应”的可迁移公式。
+4. 可脱离：换掉人物、世界观和具体冲突，结构依然成立。
+5. 可读：summary 必须按“谁在什么处境下 → 做了什么 → 造成什么结果”写清楚，用男主/女主/男反/女反/配角1等角色代称，不得用指代不明的“他/她”。
+
+以下一律不要输出：
+- 纯铺垫、过场、日常闲聊、信息说明；
+- 只有打脸前戏、没有反转结果或旁观反应的片段；
+- 只有打斗过程、没有情绪反转的段落；
+- 与本章其他候选结构重复的桥段（同类只留最强的一个）；
+- 只有关键词、没有真正情绪兑现的段落。
+
+输出 JSON 数组，每个场景最多 1 个，整章最多 2 个。字段：
+- scene_index: 整数，对应场景序号
 - type: 上面的 key，如 face_slap / level_up
-- title: 12-20 字，具体、有画面感，不要用"某某场景"这种空话
-- summary: 60-120 字，写清：谁在什么处境下做了什么，造成了什么反应
-- mechanism: 30-60 字，说明这段为什么爽
-- template: 30-60 字，用箭头串联的可迁移剧情模板
+- title: 6-16 字，具体、有画面感，不要写“某某场景”
+- summary: 40-100 字，只写事件层：谁因为什么做了什么，导致什么结果。不要逐动作复述，禁止“镜头切到/镜头切回/画面/特写/拉远/△”等编剧或分镜术语
+- hook: 20-50 字，情绪钩子：怎么把读者的愤怒/期待拉起来
+- conflict: 15-40 字，核心冲突：表面什么与真实什么在碰撞
+- release: 20-50 字，爽点释放：主角用什么动作/信息完成反转
+- loop: 15-40 字，局部闭环：围观者态度或局势如何改变
+- mechanism: 25-50 字，这段为什么爽
+- template: 25-50 字，用箭头串联的可迁移模板
 - intensity: 1-5 的整数
 - tags: 3-5 个短标签
-- quote: 最能代表该爽点的原文句子，不超过 80 字，必须来自原文
+- quote: 最能代表该桥段的原文句子，不超过 80 字，必须逐字来自原文
 
-要求：
-1. 只标真正有情绪兑现的段落，铺垫、过场、纯说明不给爽点。
-2. 同一场景最多 2 个，宁缺毋滥。
-3. 如果整章没有明显爽点，输出 []。
-4. 只输出 JSON 数组。
+如果整章没有达标桥段，输出 []。只输出 JSON 数组。
 
 {chr(10).join(blocks)}"""
 
@@ -395,11 +603,13 @@ async def llm_extract_chapter(
     novel_title: str,
     chapter_title: str,
     scenes: list[dict[str, Any]],
+    role_map: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    content = await llm.chat(
+    content = await llm.chat_role(
+        "card",
         [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": build_prompt(novel_title, chapter_title, scenes)},
+            {"role": "user", "content": build_prompt(novel_title, chapter_title, scenes, role_map)},
         ],
         temperature=0.2,
         max_tokens=2600,
@@ -434,61 +644,1420 @@ async def llm_extract_chapter(
             intensity = int(item.get("intensity") or meta["default_intensity"])
         except (TypeError, ValueError):
             intensity = meta["default_intensity"]
-        out.append({
+        summary = truncate(str(item.get("summary") or ""), 160)
+        if len(summary) < 20:
+            continue
+        if any(term in summary for term in ("镜头切", "镜头拉", "特写", "画面切", "△")):
+            # A shot-by-shot transcript is not a reusable knowledge card.
+            continue
+        payload = {
+            "hook": truncate(str(item.get("hook") or ""), 120),
+            "conflict": truncate(str(item.get("conflict") or ""), 100),
+            "release": truncate(str(item.get("release") or ""), 120),
+            "loop": truncate(str(item.get("loop") or ""), 100),
+        }
+        # A model can still return an unfulfilled setup. Fill from the source
+        # scene when possible; drop the card when there is no visible payoff.
+        if not payload["release"] or not payload["loop"]:
+            sentences = split_sentences(scene)
+            loop_i = _loop_index(sentences, meta["key"])
+            if loop_i is None:
+                continue
+            release_i = _release_index(sentences, loop_i, meta["key"], list(meta["cues"]))
+            if release_i is None:
+                continue
+            if not payload["release"]:
+                payload["release"] = truncate(_clean_sentence(sentences[release_i]), 120)
+            if not payload["loop"]:
+                payload["loop"] = truncate(_clean_sentence(sentences[loop_i]), 120)
+            if not payload["hook"]:
+                hook_i = _hook_index(sentences, release_i)
+                if hook_i is not None:
+                    payload["hook"] = truncate(_clean_sentence(sentences[hook_i]), 120)
+        if not payload["release"] or not payload["loop"]:
+            continue
+        if payload["release"] == payload["loop"]:
+            continue
+        if len(summary) < 30 or len(summary) < len(payload["release"]):
+            rebuilt = _readable_summary(
+                payload["hook"], payload["release"], payload["loop"]
+            )
+            if rebuilt:
+                summary = rebuilt
+        if len(summary) < 20:
+            continue
+        beat = {
             "_scene_index": idx,
             "type": meta["key"],
             "title": title,
-            "summary": truncate(str(item.get("summary") or ""), 160),
+            "summary": summary,
             "mechanism": truncate(str(item.get("mechanism") or meta["mechanism"]), 120),
             "template": truncate(str(item.get("template") or meta["template"]), 120),
             "excerpt": _excerpt_around(scene, quote) if quote else truncate(scene, 240),
             "tags": [str(t)[:12] for t in tags][:5],
             "intensity": max(1, min(5, intensity)),
             "position": by_index[idx]["position"],
-            "score": 0.0,
+            "score": max(4.0, intensity * 1.2),
             "source": "llm",
-        })
+            "payload": payload,
+        }
+        beat["quality"] = _trope_quality(
+            beat,
+            score=beat["score"],
+            suppress_count=1 if any(c in scene for c in SUPPRESS_CUES) else 0,
+            reaction_count=1 if any(c in scene for c in REACTION_CUES) else 0,
+            source="llm",
+        )
+        _anonymize_beat(beat, role_map or {})
+        out.append(beat)
     return out
+
+
+# --------------------------------------------------------------------------
+# Card assembly: trope / story / character
+# --------------------------------------------------------------------------
+
+def _card_search_text(beat: dict[str, Any], kind: str) -> str:
+    payload = beat.get("payload") or {}
+    parts = [
+        beat.get("title", ""), beat.get("summary", ""), beat.get("mechanism", ""),
+        beat.get("template", ""), " ".join(beat.get("tags") or []),
+        card_kind_name(kind),
+    ]
+    if kind == "story":
+        for step in payload.get("steps") or []:
+            parts.append(str(step.get("title") or ""))
+            parts.append(str(step.get("description") or ""))
+            parts.extend(str(x) for x in step.get("substeps") or [])
+        lines = payload.get("lines") or {}
+        parts.extend(str(v) for v in lines.values())
+        impact = payload.get("impact") or {}
+        parts.extend(str(v) for v in impact.values())
+    elif kind == "character":
+        parts.extend(str(t) for t in payload.get("traits") or [])
+        for key in ("contrast", "wants", "avoids", "flaws", "speech", "action", "usage"):
+            parts.append(str(payload.get(key) or ""))
+        parts.extend(str(x) for x in payload.get("evidence") or [])
+        parts.extend(str(x) for x in payload.get("source_names") or [])
+    else:
+        parts.append(str(payload.get("hook") or ""))
+        parts.append(str(payload.get("conflict") or ""))
+        parts.append(str(payload.get("release") or ""))
+        parts.append(str(payload.get("loop") or ""))
+        parts.append(beat.get("excerpt", ""))
+    return " ".join(p for p in parts if p)
+
+
+async def _vector_dedupe(
+    cards: list[dict[str, Any]],
+    kind: str,
+    novel_id: str,
+) -> tuple[list[tuple[dict[str, Any], list[float] | None]], str]:
+    """Compare new cards with the existing KB using vectors, not keywords.
+
+    Both the semantic model and the local fallback are checked so a new card
+    cannot slip in twice just because the embedding backend changed.
+    """
+    if not cards:
+        return [], embedding.LOCAL_MODEL
+    texts = [_card_search_text(c, kind) for c in cards]
+    vectors, model = await embedding.embed_texts(texts)
+    local_vectors = [local_embedding(t) for t in texts]
+
+    with db.db() as conn:
+        def load(model_name: str) -> list[list[float]]:
+            rows = conn.execute(
+                """SELECT e.vector FROM embeddings e
+                   JOIN beats b ON b.id=e.owner_id
+                   WHERE b.kind=? AND b.novel_id<>? AND e.model=?""",
+                (kind, novel_id, model_name),
+            ).fetchall()
+            return [unpack_vector(r["vector"]) for r in rows]
+
+        local_existing = load(embedding.LOCAL_MODEL)
+        remote_existing = load(model) if model != embedding.LOCAL_MODEL else []
+
+    import numpy as np
+
+    def matrix(rows: list[list[float]]):
+        return np.array(rows, dtype="float32") if rows else None
+
+    local_mat = matrix(local_existing)
+    remote_mat = matrix(remote_existing)
+    kept: list[tuple[dict[str, Any], list[float] | None]] = []
+    for card, vec, local_vec in zip(cards, vectors, local_vectors):
+        if local_mat is not None and float((local_mat @ np.asarray(local_vec, dtype="float32")).max()) >= 0.9:
+            continue
+        if remote_mat is not None and float((remote_mat @ np.asarray(vec, dtype="float32")).max()) >= 0.92:
+            continue
+        kept.append((card, vec))
+    return kept, model
+
+
+def _insert_card(
+    conn,
+    novel_id: str,
+    chapter_id: str | None,
+    chapter_title: str,
+    scene_id: str | None,
+    beat: dict[str, Any],
+    *,
+    kind: str = "trope",
+    vector: list[float] | None = None,
+    embed_model: str = "",
+) -> str:
+    beat_id = db.new_id("beat")
+    conn.execute(
+        """INSERT INTO beats(id, novel_id, chapter_id, scene_id, kind, type, title, summary,
+             mechanism, template, excerpt, tags, intensity, quality, position, payload,
+             source, chapter_title, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            beat_id, novel_id, chapter_id, scene_id, kind, beat["type"], beat["title"],
+            beat.get("summary", ""), beat.get("mechanism", ""), beat.get("template", ""),
+            beat.get("excerpt", ""), db.json_dumps(beat.get("tags") or []),
+            int(beat.get("intensity") or 3), float(beat.get("quality") or 0),
+            float(beat.get("position") or 0), db.json_dumps(beat.get("payload") or {}),
+            beat.get("source", "rule"), chapter_title, db.now(),
+        ),
+    )
+    text = _card_search_text(beat, kind)
+    db.sync_beat_fts(conn, beat_id, fts_text(text))
+    db.save_embedding(conn, "beat", beat_id, EMBED_MODEL, local_embedding(text))
+    if vector and embed_model and embed_model != EMBED_MODEL:
+        db.save_embedding(conn, "beat", beat_id, embed_model, vector)
+    return beat_id
+
+
+def _scene_for_excerpt(
+    beat: dict[str, Any],
+    start: int,
+    end: int,
+    scenes_text: list[str],
+) -> int:
+    """Attribute a beat detected on a merged window to the scene that holds its core."""
+    excerpt = re.sub(r"…", "", beat.get("excerpt") or "").strip()
+    core = excerpt[:16]
+    if core:
+        for idx in range(start, min(end, len(scenes_text) - 1) + 1):
+            if core in scenes_text[idx]:
+                return idx
+    return start
+
+
+def _normalize_title(text: str) -> str:
+    return re.sub(r"[\s“”\"「」『』·—…，。；：！？,.、（）()]", "", text or "")
+
+
+def select_trope_cards(
+    candidates: list[dict[str, Any]],
+    total_words: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Book-level curation: dedupe, score, cap.
+
+    One book should yield a reusable shelf, not one card per chapter. The
+    budget scales with length but stays hard-capped; near-duplicates and
+    low-evidence candidates are dropped before anything reaches the DB.
+    """
+    budget = max(MIN_TROPE_CARDS, min(MAX_TROPE_CARDS, round(total_words / 6000)))
+    per_type_cap = max(2, budget // 4)
+
+    exact: dict[tuple[str, str], dict[str, Any]] = {}
+    for c in candidates:
+        key = (c["type"], _normalize_title(c["title"]))
+        if key not in exact or c["quality"] > exact[key]["quality"]:
+            exact[key] = c
+
+    pool = sorted(
+        exact.values(),
+        key=lambda c: (c["quality"], float(c.get("score") or 0), c["intensity"]),
+        reverse=True,
+    )[: max(200, budget * 10)]
+
+    kept: list[dict[str, Any]] = []
+    vectors: list[list[float]] = []
+    for c in pool:
+        if c["quality"] < TROPE_MIN_QUALITY:
+            continue
+        vec = local_embedding(f"{c['title']} {c['summary']}")
+        if any(cosine(vec, v) >= 0.9 for v in vectors):
+            continue
+        kept.append(c)
+        vectors.append(vec)
+
+    # One scene should not produce several type-flavoured cards from the same
+    # dramatic moment. Keep the strongest interpretation and move on.
+    scene_seen: set[str] = set()
+    scene_unique: list[dict[str, Any]] = []
+    for c in kept:
+        key = c.get("scene_id") or (
+            f"{c.get('chapter_id', '')}:{round(float(c.get('position') or 0), 3)}"
+        )
+        if key in scene_seen:
+            continue
+        scene_seen.add(key)
+        scene_unique.append(c)
+    kept = scene_unique
+
+    curated: list[dict[str, Any]] = []
+    by_type: dict[str, int] = {}
+    for c in kept:
+        if by_type.get(c["type"], 0) >= per_type_cap:
+            continue
+        by_type[c["type"]] = by_type.get(c["type"], 0) + 1
+        curated.append(c)
+        if len(curated) >= budget:
+            break
+
+    curated.sort(key=lambda c: (c["position"], c["type"]))
+    return curated, budget
+
+
+def _build_arcs(chapters: list[dict[str, Any]], total_chars: int) -> list[list[dict[str, Any]]]:
+    if not chapters:
+        return []
+    n = min(MAX_STORY_CARDS, max(1, round(total_chars / ARC_CHAR_TARGET)))
+    n = min(n, len(chapters))
+    if n <= 1:
+        return [chapters]
+
+    target = total_chars / n
+    arcs: list[list[dict[str, Any]]] = []
+    start, acc = 0, 0
+    for i, ch in enumerate(chapters):
+        acc += len(ch["content"])
+        remaining_arcs = n - len(arcs) - 1
+        remaining_chapters = len(chapters) - i - 1
+        if (
+            i < len(chapters) - 1
+            and len(arcs) < n - 1
+            and acc >= target
+            and remaining_chapters >= remaining_arcs
+        ):
+            arcs.append(chapters[start:i + 1])
+            start, acc = i + 1, 0
+    arcs.append(chapters[start:])
+    return arcs
+
+
+def _arc_cards(arc: list[dict[str, Any]], cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ids = {ch["id"] for ch in arc}
+    return [c for c in cards if c["chapter_id"] in ids]
+
+
+# --------------------------------------------------------------------------
+# 故事卡
+# --------------------------------------------------------------------------
+
+STORY_SYSTEM = (
+    "你是资深网文结构编辑，擅长把多章剧情压缩成可复用的故事卡。"
+    "你只输出严格合法的 JSON，不输出解释。"
+)
+
+
+def _story_sentence(text: str) -> str:
+    """Story cards must name their subjects; ambiguous pronouns are dropped."""
+    clean = _clean_sentence(text)
+    if re.match(r"^(他们|她们|他|她|它|其)", clean):
+        return ""
+    return clean
+
+
+def _default_phase(index: int, total: int) -> str:
+    if index <= 0:
+        return "起"
+    if index >= total - 1:
+        return "合"
+    if index == total - 2:
+        return "转"
+    return "承"
+
+
+def _chapter_digest(arc: list[dict[str, Any]], cards: list[dict[str, Any]], limit: int = 9000) -> str:
+    by_ch: dict[str, list[dict[str, Any]]] = {}
+    for c in cards:
+        by_ch.setdefault(c["chapter_id"], []).append(c)
+    blocks: list[str] = []
+    used = 0
+    for ch in arc:
+        lines = [f"【{ch['title']}】"]
+        heads = sorted(by_ch.get(ch["id"], []), key=lambda x: x["position"])[:3]
+        for c in heads:
+            lines.append(f"- {type_name(c['type'])}：{c['title']}｜{truncate(c['summary'], 90)}")
+        if not heads:
+            lines.append("  " + truncate(re.sub(r"\s+", " ", ch["content"]), 160))
+        else:
+            lines.append("  " + truncate(re.sub(r"\s+", " ", ch["content"]), 220))
+        block = "\n".join(lines)
+        if used + len(block) > limit:
+            break
+        blocks.append(block)
+        used += len(block)
+    return "\n\n".join(blocks)
+
+
+async def llm_story_card(
+    novel_title: str,
+    arc: list[dict[str, Any]],
+    cards: list[dict[str, Any]],
+    main_name: str = "",
+    role_map: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    arc_title = f"{arc[0]['title']} — {arc[-1]['title']}"
+    digest = _chapter_digest(arc, cards)
+    mapping = "、".join(
+        f"{name}→{role}" for name, role in (role_map or {}).items()
+    ) or "（未识别，按人物功能自行代称）"
+    content = await llm.chat_role(
+        "story",
+        [
+            {"role": "system", "content": STORY_SYSTEM},
+            {"role": "user", "content": f"""把《{novel_title}》的这段剧情（{arc_title}）写成一张“故事卡”。
+
+角色映射（正文一律用角色代称，不得出现真实人名）：
+{mapping}
+
+故事卡不是章节摘要，也不是桥段合集。它必须是一条**完整、可读的叙事弧**：
+1. 起承转合齐全：起（主角的处境与目标）→ 承（局势发展与压力升级）→ 转（危机、误判或底牌反转）→ 合（最终结果：得到/失去什么，关系、地位、事业或悬念发生了什么不可逆变化）。至少 4 个步骤。
+2. 合必须落地：不能把“决心离开”“决定分手”“正面相遇”“攥紧裙摆强撑”“得知真相”当成结局；这些是转折或悬念。合要写清最终发生了什么、主角最后处于什么新状态。
+3. 因果可读：summary 要让人不看正文也知道发生了什么故事，按“起因 → 目标 → 阻碍 → 转折 → 结局”写；每一步写清“因为什么 → 谁做了什么 → 导致什么”。
+4. 指代明确：正文里写角色代称（男主/女主/男反/女反/配角1…），不要用“他/她/对方/那个人”指代不清。
+5. 关键细节放电影：在决定爽感的节点写清动作、神态、台词或微表情，但不要逐动作复述，不要写“镜头切到/镜头切回/画面/特写/拉远”等编剧术语。
+6. 明暗双线强挂钩：明线写台前硬撑与反击，暗线写幕后提前布局。
+7. 落地影响有闭环：交代角色关系、主线悬念、外部格局的实质洗牌。
+
+如果素材不足以支撑 4 个有区分度的步骤，或看不出最终结局，输出 {{}}。
+
+输出 JSON 对象：
+{{
+  "title": "6-14 字，像「背后高人」这样的故事名，不要写第几章",
+  "goal": "20-40 字，主角在这段剧情里想要什么",
+  "summary": "80-150 字，按起因→目标→阻碍→转折→结局写，人物用角色代称",
+  "steps": [
+    {{"phase": "起|承|转|合", "title": "6-12 字步骤名", "description": "60-140 字，写清谁因为什么做了什么、导致什么；不要用指代不明的他/她；不要写镜头语言", "substeps": ["关键子步骤，0-3 条"]}}
+  ],
+  "outcome": "40-80 字，最终结果：得到/失去什么，关系或格局发生了什么不可逆变化。禁止写‘决心离开/决定分手/正面相遇/强撑’这类未完成状态",
+  "lines": {{"bright": "明线：台前谁在硬撑/反击", "dark": "暗线：幕后谁在提前布局"}},
+  "impact": {{"characters": "对角色关系的影响", "plot": "对主线悬念的影响", "world": "对外部格局的影响"}},
+  "tags": ["3-5 个短标签"],
+  "intensity": 1-5 的整数
+}}
+
+剧情材料：
+{digest}"""},
+        ],
+        temperature=0.25,
+        max_tokens=2600,
+    )
+    data = llm.parse_json_object(content)
+    if not data:
+        return None
+
+    raw_steps = data.get("steps") or []
+    steps = []
+    phases = {"起", "承", "转", "合"}
+    for step in raw_steps:
+        if not isinstance(step, dict):
+            continue
+        desc = _story_sentence(str(step.get("description") or "").strip())
+        if len(desc) < 30:
+            continue
+        phase = str(step.get("phase") or "").strip()
+        if phase not in phases:
+            phase = ""
+        subs = step.get("substeps") or []
+        steps.append({
+            "phase": phase,
+            "title": truncate(str(step.get("title") or "").strip(), 24),
+            "description": truncate(desc, 220),
+            "substeps": [truncate(str(x), 120) for x in subs if str(x).strip()][:3],
+        })
+    if len(steps) < 4:
+        return None
+    for i, step in enumerate(steps):
+        if not step["phase"]:
+            step["phase"] = _default_phase(i, len(steps))
+
+    lines_raw = data.get("lines") if isinstance(data.get("lines"), dict) else {}
+    bright = truncate(str(lines_raw.get("bright") or ""), 140)
+    dark = truncate(str(lines_raw.get("dark") or ""), 140)
+    if not bright or not dark:
+        return None
+    goal = truncate(_story_sentence(str(data.get("goal") or "")), 140)
+    outcome = truncate(_story_sentence(str(data.get("outcome") or "")), 220)
+    if not goal or not outcome:
+        return None
+    impact_raw = data.get("impact") if isinstance(data.get("impact"), dict) else {}
+    card = {
+        "type": "story",
+        "title": truncate(str(data.get("title") or arc_title).strip(), 24),
+        "summary": truncate(_story_sentence(str(data.get("summary") or "")) or
+                            f"从「{steps[0]['title']}」起势，经 {len(steps)} 个关键节点推进，最终以「{steps[-1]['title']}」收束。", 240),
+        "mechanism": "",
+        "template": "",
+        "excerpt": "",
+        "tags": [truncate(str(t), 12) for t in (data.get("tags") or []) if str(t).strip()][:5],
+        "intensity": max(1, min(5, int(data.get("intensity") or 4))),
+        "position": arc[0]["position"],
+        "source": "llm",
+        "payload": {
+            "goal": goal,
+            "outcome": outcome,
+            "steps": steps,
+            "lines": {"bright": bright, "dark": dark},
+            "impact": {k: truncate(str(impact_raw.get(k) or ""), 160) for k in ("characters", "plot", "world")},
+            "chapter_range": [arc[0]["title"], arc[-1]["title"]],
+            "chapter_ids": [ch["id"] for ch in arc],
+        },
+        "chapter_title": f"{arc[0]['title']} — {arc[-1]['title']}",
+    }
+    card["quality"] = _story_quality(card)
+    return card
+
+
+def _story_quality(card: dict[str, Any]) -> float:
+    payload = card.get("payload") or {}
+    steps = payload.get("steps") or []
+    q = min(len(steps), 6) / 6 * 30
+    lengths = [len(s.get("description") or "") for s in steps]
+    avg = sum(lengths) / len(lengths) if lengths else 0
+    q += min(avg, 80) / 80 * 20
+    phases = {str(s.get("phase") or "") for s in steps}
+    if {"起", "承", "转", "合"} <= phases:
+        q += 10
+    elif len(phases & {"起", "承", "转", "合"}) >= 3:
+        q += 4
+    impact = payload.get("impact") or {}
+    q += 6 * sum(1 for key in ("characters", "plot", "world") if impact.get(key))
+    q += 8 if payload.get("goal") else 0
+    q += 10 if len(payload.get("outcome") or "") >= 20 else 0
+    lines = payload.get("lines") or {}
+    q += 6 if lines.get("bright") and lines.get("dark") else 0
+    summary = card.get("summary") or ""
+    q += 8 if len(summary) >= 80 else (4 if len(summary) >= 50 else 0)
+    if any(k in summary for k in ("起：", "转：", "合：", "因为", "随后", "最终", "却")):
+        q += 6
+    q += 8 if card.get("source") == "llm" else 0
+    title = card.get("title") or ""
+    q += 6 if title and "章" not in title else 2
+    return round(min(100.0, q), 1)
+
+
+async def llm_story_review(
+    card: dict[str, Any],
+    digest: str,
+    main_name: str = "",
+) -> dict[str, Any] | None:
+    """Second pass: a story card without a real 合 is rejected or rewritten."""
+    payload = card.get("payload") or {}
+    current = {
+        "title": card.get("title"),
+        "goal": payload.get("goal"),
+        "summary": card.get("summary"),
+        "steps": payload.get("steps"),
+        "outcome": payload.get("outcome"),
+        "lines": payload.get("lines"),
+        "impact": payload.get("impact"),
+    }
+    content = await llm.chat_role(
+        "review",
+        [
+            {"role": "system", "content": STORY_SYSTEM},
+            {"role": "user", "content": f"""你是故事卡审稿编辑。检查下面这张故事卡是否完整、可读。
+
+合格标准：
+1. summary 让人不看正文也知道发生了什么故事：起因、主角目标、主要阻碍、转折、最终结局。
+2. 必须真的写到“合”：outcome 和 phase=合 的步骤写的是最终结果（得到/失去什么，关系、地位、事业或悬念发生了什么不可逆变化）。
+3. 不允许把“决心离开”“决定分手”“正面相遇”“攥紧裙摆强撑”“得知真相”当作结局——这些是转折或悬念。
+4. 不允许镜头语言（镜头切到/切回/画面/特写/拉远）或逐动作流水账。
+5. 人物用角色代称（男主/女主/男反/女反/配角1…），不用指代不明的他/她。
+
+如果已经合格，原样返回。如果不合格，根据材料改写一张完整故事卡，返回同样 JSON 结构。
+如果材料不足以补全真正的结局，返回 {{}}。
+
+返回格式：{{"card": {{...完整故事卡...}}}} 或 {{}}
+
+当前故事卡：
+{json.dumps(current, ensure_ascii=False)}
+
+剧情材料：
+{digest}"""},
+        ],
+        temperature=0.2,
+        max_tokens=2600,
+    )
+    data = llm.parse_json_object(content)
+    revised = data.get("card") if isinstance(data, dict) else None
+    if not isinstance(revised, dict):
+        return None
+
+    raw_steps = revised.get("steps") or []
+    steps = []
+    phases = {"起", "承", "转", "合"}
+    for step in raw_steps:
+        if not isinstance(step, dict):
+            continue
+        desc = _story_sentence(str(step.get("description") or ""))
+        if len(desc) < 30:
+            continue
+        phase = str(step.get("phase") or "").strip()
+        if phase not in phases:
+            phase = ""
+        steps.append({
+            "phase": phase,
+            "title": truncate(str(step.get("title") or "").strip(), 24),
+            "description": truncate(desc, 220),
+            "substeps": [truncate(str(x), 120) for x in (step.get("substeps") or []) if str(x).strip()][:3],
+        })
+    if len(steps) < 4:
+        return None
+    for i, step in enumerate(steps):
+        if not step["phase"]:
+            step["phase"] = _default_phase(i, len(steps))
+
+    summary = _story_sentence(str(revised.get("summary") or ""))
+    goal = _story_sentence(str(revised.get("goal") or ""))
+    outcome = _story_sentence(str(revised.get("outcome") or ""))
+    if not summary or not goal or not outcome:
+        return None
+    card["title"] = truncate(str(revised.get("title") or card["title"]).strip(), 24)
+    card["summary"] = truncate(summary, 240)
+    payload["goal"] = truncate(goal, 140)
+    payload["outcome"] = truncate(outcome, 220)
+    payload["steps"] = steps
+    lines = revised.get("lines") if isinstance(revised.get("lines"), dict) else {}
+    if lines.get("bright") and lines.get("dark"):
+        payload["lines"] = {
+            "bright": truncate(str(lines["bright"]), 140),
+            "dark": truncate(str(lines["dark"]), 140),
+        }
+    impact = revised.get("impact") if isinstance(revised.get("impact"), dict) else {}
+    for key in ("characters", "plot", "world"):
+        if impact.get(key):
+            payload["impact"][key] = truncate(str(impact[key]), 160)
+    card["quality"] = _story_quality(card)
+    return card
+
+
+    payload = card.get("payload") or {}
+    steps = payload.get("steps") or []
+    q = min(len(steps), 6) / 6 * 30
+    lengths = [len(s.get("description") or "") for s in steps]
+    avg = sum(lengths) / len(lengths) if lengths else 0
+    q += min(avg, 80) / 80 * 20
+    phases = {str(s.get("phase") or "") for s in steps}
+    if {"起", "承", "转", "合"} <= phases:
+        q += 10
+    elif len(phases & {"起", "承", "转", "合"}) >= 3:
+        q += 4
+    impact = payload.get("impact") or {}
+    q += 6 * sum(1 for key in ("characters", "plot", "world") if impact.get(key))
+    q += 8 if payload.get("goal") else 0
+    q += 10 if len(payload.get("outcome") or "") >= 20 else 0
+    lines = payload.get("lines") or {}
+    q += 6 if lines.get("bright") and lines.get("dark") else 0
+    summary = card.get("summary") or ""
+    q += 8 if len(summary) >= 80 else (4 if len(summary) >= 50 else 0)
+    if any(k in summary for k in ("起：", "转：", "合：", "因为", "随后", "最终", "却")):
+        q += 6
+    q += 8 if card.get("source") == "llm" else 0
+    title = card.get("title") or ""
+    q += 6 if title and "章" not in title else 2
+    return round(min(100.0, q), 1)
+
+
+def _strip_type_prefix(title: str) -> str:
+    names = "|".join(re.escape(t["name"]) for t in BEAT_TYPES)
+    return re.sub(rf"^(?:{names})·", "", title or "")
+
+
+def _rule_story_card(
+    arc: list[dict[str, Any]],
+    cards: list[dict[str, Any]],
+    main_name: str = "",
+) -> dict[str, Any] | None:
+    def short_title(ch: dict[str, Any]) -> str:
+        return re.sub(r"^第[零〇一二三四五六七八九十百千万两0-9]+[章回节卷]\s*", "", ch["title"]).strip()
+
+    by_chapter: dict[str, list[dict[str, Any]]] = {}
+    for c in cards:
+        by_chapter.setdefault(c["chapter_id"], []).append(c)
+
+    # One step per chapter: a story card is a multi-chapter blueprint, so the
+    # spine should follow the arc, not every isolated trope inside it.
+    steps = []
+    for ch in arc:
+        ch_cards = by_chapter.get(ch["id"]) or []
+        if not ch_cards:
+            continue
+        best = max(ch_cards, key=lambda c: (float(c.get("quality") or 0), int(c["intensity"])))
+        payload = best.get("payload") or {}
+        parts: list[str] = []
+        if not steps and payload.get("hook"):
+            hook = _story_sentence(payload["hook"])
+            if hook:
+                parts.append(hook)
+        for key in ("release", "loop"):
+            sentence = _story_sentence(payload.get(key) or "")
+            if sentence and sentence not in parts:
+                parts.append(sentence)
+        description = "；".join(parts[:2])
+        if not description:
+            continue
+        steps.append({
+            "phase": "",
+            "title": truncate(short_title(ch), 24),
+            "description": truncate(description, 200),
+            "substeps": [],
+        })
+    if len(steps) < 4:
+        return None
+    for i, step in enumerate(steps):
+        step["phase"] = _default_phase(i, len(steps))
+
+    arc_title = f"{short_title(arc[0])}→{short_title(arc[-1])}"
+    turn = next((s for s in steps if s["phase"] == "转"), steps[-2])
+    impact = {
+        "characters": f"主角与对手的关系在「{steps[-1]['title']}」完成一次明确反转。",
+        "plot": f"推进 {len(steps)} 个关键节点，从「{steps[0]['title']}」走到「{steps[-1]['title']}」。",
+        "world": "",
+    }
+    turn_desc = turn["description"].split("；")[0]
+    summary = (
+        f"从「{steps[0]['title']}」起势，中段局势持续升级；"
+        f"转折在「{turn['title']}」：{turn_desc}；"
+        f"最终以「{steps[-1]['title']}」收束。"
+    )
+    card = {
+        "type": "story",
+        "title": truncate(arc_title, 24),
+        "summary": truncate(summary, 240),
+        "mechanism": "",
+        "template": " → ".join(f"{s['phase']}·{s['title']}" for s in steps[:6]),
+        "excerpt": "",
+        "tags": list(dict.fromkeys(type_name(c["type"]) for c in cards))[:5],
+        "intensity": max(3, min(5, round(sum(c["intensity"] for c in cards) / len(cards)))),
+        "position": arc[0]["position"],
+        "source": "rule",
+        "payload": {
+            "steps": steps,
+            "lines": {"bright": "", "dark": ""},
+            "impact": impact,
+            "chapter_range": [arc[0]["title"], arc[-1]["title"]],
+            "chapter_ids": [ch["id"] for ch in arc],
+        },
+        "chapter_title": f"{arc[0]['title']} — {arc[-1]['title']}",
+    }
+    card["quality"] = _story_quality(card)
+    return card
+
+
+# --------------------------------------------------------------------------
+# 人设卡
+# --------------------------------------------------------------------------
+
+SURNAMES = (
+    "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜戚谢邹喻"
+    "柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳鲍史唐费廉岑薛雷贺倪汤"
+    "滕殷罗毕郝邬安常乐于时傅皮卞齐康伍余元卜顾孟平黄和穆萧尹姚邵汪祁毛禹狄"
+    "米贝明臧计伏成戴谈宋茅庞熊纪舒屈项祝董梁杜阮蓝闵席季麻强贾路娄危江童颜"
+    "郭梅盛林刁钟徐邱骆高夏蔡田樊胡凌霍虞万支柯管卢莫房裘解应宗丁宣邓郁单杭"
+    "洪包诸左石崔吉龚程邢裴陆荣翁荀羊惠甄曲封芮储靳松井段富巫乌焦巴弓牧山谷"
+    "车侯全班仰秋仲伊宫宁仇栾暴甘历戎祖武符刘景詹束龙叶幸司韶黎薄印宿白怀蒲"
+    "邰鄂索咸赖卓蔺屠蒙池乔阴胥能苍双闻莘党翟谭贡劳逄姬申扶堵冉宰郦雍桑桂濮"
+    "牛寿通边扈燕冀浦尚农温别庄晏柴瞿阎充慕连茹习宦艾鱼容向古易慎戈廖庾终暨"
+    "居衡步都耿满弘匡国文寇广禄东欧沃利蔚越师巩聂晁融冷辛简饶空曾沙养鞠丰巢"
+    "关蒯相查后荆红游竺权盖益桓"
+)
+NAME_RE = re.compile(rf"([{SURNAMES}][一-鿿]{{1,2}})")
+NAME_SPEECH_RE = re.compile(
+    rf"([{SURNAMES}][一-鿿]{{1,2}}?)"
+    r"(?:说道|说|道|问|笑|答|开口|冷笑|沉声|低声|哼|喝道|叹道|摇头|点头|皱眉|挑眉|沉默)"
+)
+NAME_STOP = {
+    "于是", "然后", "现在", "已经", "如果", "因为", "所以", "起来", "出来",
+    "一个", "自己", "他们", "我们", "你们", "这个", "那个", "知道", "看着",
+    "心中", "只是", "还是", "这样", "那样", "时候", "这里", "那里", "什么",
+    "怎么", "为什么", "林间", "高处", "石头", "西门", "东方", "南方", "北方",
+    "白天", "黄金", "平衡", "安全", "成功", "成全", "万元", "万一", "马上",
+}
+
+TRAIT_CUES: dict[str, tuple[str, ...]] = {
+    "冷静自持": ("平静", "冷静", "淡然", "淡淡", "不动声色", "沉稳", "从容"),
+    "深藏不露": ("其实", "早已", "早就", "料定", "布局", "看似", "实则", "隐藏", "深不可测"),
+    "果决狠辣": ("杀意", "冷声", "狠", "不容", "抬手", "一剑", "斩", "杀"),
+    "护短": ("护住", "挡在", "谁敢", "动她", "动他", "救下", "护短"),
+    "隐忍": ("隐忍", "咬牙", "沉默", "没说话", "垂下", "一声不吭"),
+    "狂妄跋扈": ("狂妄", "嚣张", "跋扈", "看不起", "不屑", "嘲讽", "讥讽", "冷笑"),
+    "怯懦": ("慌了", "发抖", "颤抖", "害怕", "胆怯", "怯懦", "脸色惨白", "六神无主"),
+    "温柔": ("轻声", "温柔", "扶", "柔声", "笑意"),
+    "骄傲自信": ("天才", "骄傲", "自信", "胜券在握", "高高在上"),
+    "城府深沉": ("算计", "棋子", "圈套", "收网", "将计就计", "料"),
+}
+
+ARCHETYPE = {
+    "深藏不露": "幕后操盘型",
+    "果决狠辣": "杀伐果断型",
+    "护短": "护短靠山型",
+    "隐忍": "隐忍翻盘型",
+    "狂妄跋扈": "嚣张反派型",
+    "冷静自持": "冷静谋士型",
+    "温柔": "温柔治愈型",
+    "骄傲自信": "天才骄子型",
+    "城府深沉": "智谋布局型",
+    "怯懦": "怯懦配角型",
+}
+
+CHARACTER_SYSTEM = (
+    "你是资深网文人物编辑，擅长从正文里提炼不绑定剧情的抽象人设卡。"
+    "你只输出严格合法的 JSON，不输出解释。"
+)
+
+
+SURNAME_SET = set(SURNAMES)
+
+NAME_NOISE = {
+    "丹田", "灵石", "白光", "佩剑", "满堂", "苏家", "赵家", "林家", "木剑",
+    "车驾", "巴掌", "冷笑", "小姐", "少爷", "大少爷", "老夫", "公子", "宗主",
+    "长老", "城主", "家主", "师父", "前辈", "弟子", "姑娘", "掌柜", "老板",
+}
+
+
+def _name_counts(text: str) -> dict[str, int]:
+    """Count plausible person names, preferring jieba's nr tags.
+
+    The regex fallback is greedy, so 赵坤慢 also surfaces as a 3-char match;
+    the jieba path avoids that class of noise in normal Chinese prose.
+    """
+    counts: dict[str, int] = {}
+    if _HAS_POSSEG:
+        for word, flag in pseg.cut(text):
+            if not flag.startswith("nr"):
+                continue
+            if not (2 <= len(word) <= 3) or word[0] not in SURNAME_SET:
+                continue
+            if word in NAME_STOP or word in NAME_NOISE:
+                continue
+            counts[word] = counts.get(word, 0) + 1
+    if counts:
+        return counts
+
+    for m in NAME_RE.finditer(text):
+        full = m.group(1)
+        for cand in {full, full[:2]}:
+            if len(cand) < 2 or cand in NAME_STOP or cand in NAME_NOISE:
+                continue
+            if cand[-1] in "的了在是和与等中上下里后前来去着":
+                continue
+            counts[cand] = counts.get(cand, 0) + 1
+    return counts
+
+
+def _detect_names(text: str, limit: int = 6) -> list[str]:
+    counts = _name_counts(text)
+
+    attrib: dict[str, int] = {}
+    for m in NAME_SPEECH_RE.finditer(text):
+        name = m.group(1)
+        if name in counts:
+            attrib[name] = attrib.get(name, 0) + 1
+
+    scored = []
+    for name, count in counts.items():
+        if count < 4:
+            continue
+        if attrib.get(name, 0) < 1 and count < 8:
+            continue
+        score = count + attrib.get(name, 0) * 5
+        scored.append((score, count, attrib.get(name, 0), name))
+    scored.sort(reverse=True)
+
+    names: list[str] = []
+    for score, count, attrib_count, name in scored:
+        # Drop truncations like 林砚袖 when the shorter 林砚 is already kept.
+        if any(name != kept and name.startswith(kept) for kept in names):
+            continue
+        names.append(name)
+        if len(names) >= limit:
+            break
+    return names
+
+
+def _name_pool(text: str) -> set[str]:
+    """Broader candidate set than the curated cards, used only for attribution.
+
+    If a sentence contains two plausible names, a trait cue from the other
+    character's clause must not be credited to ours.
+    """
+    return {name for name, count in _name_counts(text).items() if count >= 2}
+
+
+def _relevant_sentences(
+    name: str,
+    sentences: list[str],
+    known_names: set[str],
+) -> list[str]:
+    """Sentences that describe this character, including one pronoun continuation."""
+    out: list[str] = []
+    for i, s in enumerate(sentences):
+        if name in s:
+            out.append(s)
+            if i + 1 < len(sentences):
+                nxt = sentences[i + 1]
+                if nxt.lstrip().startswith(("他", "她")) and not any(
+                    other in nxt for other in known_names if other != name
+                ):
+                    out.append(nxt)
+    return out
+
+
+def _traits_for(
+    name: str,
+    sentences: list[str],
+    known_names: set[str],
+) -> tuple[list[str], list[str]]:
+    counts: dict[str, int] = {}
+    evidence: list[str] = []
+    for s in sentences:
+        has_name = name in s
+        others = [n for n in known_names if n != name and n in s]
+        if has_name and others:
+            # Two named characters in one sentence: only trust clauses that
+            # actually belong to this name, so 赵坤's 跋扈 doesn't become 林砚's.
+            units = [c for c in re.split(r"[，,。；;：:！？!?…—]+", s) if name in c]
+        elif has_name:
+            units = [s]
+        else:
+            # Pronoun continuation, pre-filtered by _relevant_sentences.
+            if others:
+                continue
+            units = [s]
+        hits = [
+            t for t, cues in TRAIT_CUES.items()
+            if any(cue in unit for unit in units for cue in cues)
+        ]
+        if not hits:
+            continue
+        for t in hits:
+            counts[t] = counts.get(t, 0) + 1
+        evidence.append(_clean_sentence(s))
+    ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+    return [t for t, _ in ranked[:3]], evidence[:4]
+
+
+def _character_quality(
+    card: dict[str, Any],
+    mentions: int,
+    *,
+    source: str,
+) -> float:
+    payload = card.get("payload") or {}
+    q = min(mentions, 40) / 40 * 25
+    q += min(len(payload.get("traits") or []), 3) / 3 * 18
+    q += 8 if payload.get("contrast") else 0
+    q += min(len(payload.get("evidence") or []), 3) / 3 * 8
+    q += 8 if source == "llm" else 0
+    q += 12 if all(payload.get(k) for k in ("wants", "avoids", "flaws")) else 0
+    q += 8 if len(card.get("summary") or "") >= 30 else 0
+    title = card.get("title") or ""
+    q += 10 if "·" in title else 4
+    return round(min(100.0, q), 1)
+
+
+def _rule_character_cards(
+    text: str,
+    chapters: list[dict[str, Any]],
+    names: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    sentences = split_sentences(text)
+    names = names if names is not None else _detect_names(text)
+    known = _name_pool(text) | set(names)
+    cards: list[dict[str, Any]] = []
+    for name in names:
+        mentions = text.count(name)
+        name_sents = _relevant_sentences(name, sentences, known)
+        if len(name_sents) < 3:
+            continue
+        traits, evidence = _traits_for(name, name_sents, known)
+        if not traits:
+            continue
+        archetype = ARCHETYPE.get(traits[0], "性格鲜明型")
+        contrast = next(
+            (_clean_sentence(s) for s in evidence
+             if any(k in s for k in ("看似", "表面", "实则", "其实", "装作", "不显", "淡淡", "平静"))),
+            "",
+        )
+        clean_evidence = next(
+            (e for e in evidence if '"' not in e and "“" not in e and len(e) >= 10),
+            evidence[0] if evidence else "",
+        )
+        summary_bits = [f"{name}：" + "、".join(traits)]
+        if clean_evidence:
+            summary_bits.append(clean_evidence)
+        card = {
+            "type": "character",
+            "title": truncate(f"{archetype}·{name}", 24),
+            "summary": truncate("。".join(summary_bits), 180),
+            "mechanism": "",
+            "template": "",
+            "excerpt": truncate(evidence[0], 200) if evidence else "",
+            "tags": list(dict.fromkeys([archetype, *traits]))[:5],
+            "intensity": 3,
+            "position": 0.0,
+            "source": "rule",
+            "payload": {
+                "traits": traits,
+                "contrast": truncate(contrast, 140),
+                "wants": "",
+                "avoids": "",
+                "flaws": "",
+                "speech": "",
+                "action": "",
+                "usage": "",
+                "evidence": [truncate(e, 160) for e in evidence],
+                "source_names": [name],
+                "mentions": mentions,
+            },
+            "chapter_title": "",
+        }
+        card["quality"] = _character_quality(card, mentions, source="rule")
+        cards.append(card)
+    cards.sort(key=lambda c: c["quality"], reverse=True)
+    return cards
+
+
+def _sample_text(text: str, chapters: list[dict[str, Any]], limit: int = 12000) -> str:
+    if len(text) <= limit:
+        return text
+    n = min(len(chapters), 10)
+    step = max(1, len(chapters) // max(1, n))
+    picks: list[str] = []
+    used = 0
+    for ch in chapters[::step][:n]:
+        chunk = ch["content"][:1400]
+        picks.append(chunk)
+        used += len(chunk)
+        if used >= limit:
+            break
+    return "\n\n".join(picks)[:limit]
+
+
+def _anonymize(text: str, role_map: dict[str, str]) -> str:
+    """Guarantee standardized role tokens even if the model slips a real name."""
+    if not text or not role_map:
+        return text
+    for name, role in sorted(role_map.items(), key=lambda kv: -len(kv[0])):
+        if name and role:
+            text = text.replace(name, role)
+    return text
+
+
+def _anonymize_beat(beat: dict[str, Any], role_map: dict[str, str]) -> None:
+    if not role_map:
+        return
+    for key in ("title", "summary", "mechanism", "template"):
+        beat[key] = _anonymize(str(beat.get(key) or ""), role_map)
+    payload = beat.setdefault("payload", {})
+    for key in ("hook", "conflict", "release", "loop"):
+        payload[key] = _anonymize(str(payload.get(key) or ""), role_map)
+    beat["tags"] = [_anonymize(str(t), role_map) for t in (beat.get("tags") or [])]
+
+
+def _anonymize_story(card: dict[str, Any], role_map: dict[str, str]) -> None:
+    if not role_map:
+        return
+    card["title"] = _anonymize(str(card.get("title") or ""), role_map)
+    card["summary"] = _anonymize(str(card.get("summary") or ""), role_map)
+    payload = card.setdefault("payload", {})
+    for key in ("goal", "outcome"):
+        payload[key] = _anonymize(str(payload.get(key) or ""), role_map)
+    for step in payload.get("steps") or []:
+        step["title"] = _anonymize(str(step.get("title") or ""), role_map)
+        step["description"] = _anonymize(str(step.get("description") or ""), role_map)
+        step["substeps"] = [
+            _anonymize(str(x), role_map) for x in step.get("substeps") or []
+        ]
+    for key, value in (payload.get("lines") or {}).items():
+        payload["lines"][key] = _anonymize(str(value), role_map)
+    for key, value in (payload.get("impact") or {}).items():
+        payload["impact"][key] = _anonymize(str(value), role_map)
+    card["tags"] = [_anonymize(str(t), role_map) for t in (card.get("tags") or [])]
+
+
+async def llm_character_cards(
+    novel_title: str,
+    text: str,
+    chapters: list[dict[str, Any]],
+) -> dict[str, Any]:
+    sample = _sample_text(text, chapters)
+    content = await llm.chat_role(
+        "character",
+        [
+            {"role": "system", "content": CHARACTER_SYSTEM},
+            {"role": "user", "content": f"""从《{novel_title}》正文里提炼 1-3 张“人设卡”。
+
+人设卡是给人物立的抽象性格说明书：不绑定具体剧情，只提炼他骨子里是什么人、遇到事会怎么干，以后写任何新故事都能直接套进去。
+合并同一原型的角色，抓主要人物即可；出场太少、看不出性格的不要输出。
+所有人设卡必须标准化：正文用角色代称，不写真实人名。角色代称只能取：
+{ROLE_GUIDE}
+
+每张卡输出字段：
+- name: 6-12 字人设名，例如「幕后操盘型靠山」，不要写真实人名
+- role: 角色代称，只能取上面的词
+- summary: 一句话概述，30-60 字，用角色代称
+- contrast: 20-50 字，表面怎样、实际怎样
+- wants: 15-40 字，图什么
+- avoids: 15-40 字，不干啥
+- flaws: 15-40 字，有啥毛病
+- speech: 15-40 字，说话习惯
+- action: 15-40 字，办事习惯
+- usage: 15-40 字，在书里干啥用
+- traits: 3-5 个性格关键词
+- source_names: 对应原文人物名，0-3 个（仅用于建立映射，不写进正文）
+- tags: 3-5 个短标签
+- intensity: 1-5 的整数
+
+只输出 JSON 数组。如果素材不足，输出 []。
+
+正文采样：
+{sample}"""},
+        ],
+        temperature=0.3,
+        max_tokens=2200,
+    )
+    items = llm.parse_json_array(content)
+
+    roles: dict[str, str] = {}
+    for item in items:
+        role = resolve_role(str(item.get("role") or ""))
+        if not role:
+            continue
+        for source in item.get("source_names") or []:
+            source = str(source).strip()
+            if source:
+                roles[source] = role
+
+    cards: list[dict[str, Any]] = []
+    for item in items:
+        name = truncate(_anonymize(str(item.get("name") or "").strip(), roles), 24)
+        summary = truncate(_anonymize(str(item.get("summary") or "").strip(), roles), 160)
+        if not name or len(summary) < 15:
+            continue
+        role = resolve_role(str(item.get("role") or ""))
+        source_names = [
+            str(x).strip() for x in (item.get("source_names") or []) if str(x).strip()
+        ][:3]
+        mentions = max(10, sum(text.count(n) for n in source_names))
+        payload = {
+            "role": role,
+            "traits": [truncate(str(t), 12) for t in (item.get("traits") or []) if str(t).strip()][:5],
+            "contrast": truncate(_anonymize(str(item.get("contrast") or ""), roles), 160),
+            "wants": truncate(_anonymize(str(item.get("wants") or ""), roles), 120),
+            "avoids": truncate(_anonymize(str(item.get("avoids") or ""), roles), 120),
+            "flaws": truncate(_anonymize(str(item.get("flaws") or ""), roles), 120),
+            "speech": truncate(_anonymize(str(item.get("speech") or ""), roles), 120),
+            "action": truncate(_anonymize(str(item.get("action") or ""), roles), 120),
+            "usage": truncate(_anonymize(str(item.get("usage") or ""), roles), 120),
+            "evidence": [],
+            "source_names": source_names,
+            "mentions": mentions,
+        }
+        card = {
+            "type": "character",
+            "title": name,
+            "summary": summary,
+            "mechanism": "",
+            "template": "",
+            "excerpt": "",
+            "tags": [truncate(str(t), 12) for t in (item.get("tags") or []) if str(t).strip()][:5],
+            "intensity": max(1, min(5, int(item.get("intensity") or 3))),
+            "position": 0.0,
+            "source": "llm",
+            "payload": payload,
+            "chapter_title": "",
+        }
+        card["quality"] = _character_quality(card, mentions, source="llm")
+        cards.append(card)
+    cards.sort(key=lambda c: c["quality"], reverse=True)
+    return {"cards": cards[:MAX_CHARACTER_CARDS], "roles": roles}
+
+
+def _dedupe_story_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Two story cards covering the same arc are one card, not two."""
+    kept: list[dict[str, Any]] = []
+    for card in sorted(cards, key=lambda c: float(c.get("quality") or 0), reverse=True):
+        payload = card.get("payload") or {}
+        ids = set(payload.get("chapter_ids") or [])
+        vec = local_embedding(_card_search_text(card, "story"))
+        duplicate = False
+        for other in kept:
+            opayload = other.get("payload") or {}
+            oids = set(opayload.get("chapter_ids") or [])
+            overlap = len(ids & oids) / max(1, len(ids | oids))
+            same_title = _normalize_title(card["title"]) == _normalize_title(other["title"])
+            same_arc = bool(ids and oids and overlap >= 0.5)
+            same_text = cosine(vec, local_embedding(_card_search_text(other, "story"))) >= 0.9
+            if same_title or same_arc or same_text:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(card)
+    return kept
+
+
+def _merge_character_card(keep: dict[str, Any], dup: dict[str, Any]) -> None:
+    """Keep the stronger card but recover fields/aliases from the duplicate."""
+    kp = keep.setdefault("payload", {})
+    dp = dup.get("payload") or {}
+    for key in ("contrast", "wants", "avoids", "flaws", "speech", "action", "usage"):
+        if not kp.get(key) and dp.get(key):
+            kp[key] = dp[key]
+    kp["traits"] = list(dict.fromkeys([*(kp.get("traits") or []), *(dp.get("traits") or [])]))[:5]
+    kp["evidence"] = list(dict.fromkeys([*(kp.get("evidence") or []), *(dp.get("evidence") or [])]))[:4]
+    kp["source_names"] = list(dict.fromkeys([
+        *(kp.get("source_names") or []), *(dp.get("source_names") or []),
+    ]))
+    kp["mentions"] = int(kp.get("mentions") or 0) + int(dp.get("mentions") or 0)
+    keep["quality"] = _character_quality(
+        keep, int(kp.get("mentions") or 0), source=keep.get("source", "rule")
+    )
+
+
+def _dedupe_character_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Same character / same archetype should produce one card, not a pile."""
+    kept: list[dict[str, Any]] = []
+    for card in sorted(cards, key=lambda c: float(c.get("quality") or 0), reverse=True):
+        payload = card.get("payload") or {}
+        names = set(payload.get("source_names") or [])
+        traits = set(payload.get("traits") or [])
+        archetype = card.get("title", "").split("·")[0]
+        vec = local_embedding(_card_search_text(card, "character"))
+        match: dict[str, Any] | None = None
+        for other in kept:
+            opayload = other.get("payload") or {}
+            onames = set(opayload.get("source_names") or [])
+            otraits = set(opayload.get("traits") or [])
+            oarch = other.get("title", "").split("·")[0]
+            same_name = bool(names and onames and names & onames)
+            same_title = _normalize_title(card["title"]) == _normalize_title(other["title"])
+            same_arch = bool(
+                archetype and archetype == oarch
+                and traits and otraits
+                and len(traits & otraits) / max(1, len(traits | otraits)) >= 0.5
+            )
+            same_text = cosine(vec, local_embedding(_card_search_text(other, "character"))) >= 0.92
+            if same_name or same_title or same_arch or same_text:
+                match = other
+                break
+        if match:
+            _merge_character_card(match, card)
+        else:
+            kept.append(card)
+    return kept
 
 
 # --------------------------------------------------------------------------
 # Pipeline
 # --------------------------------------------------------------------------
 
-def _insert_beat(
-    conn,
+def _book_sample(text: str, limit: int = 1500) -> str:
+    """Three slices from beginning/middle/end: enough for a duplicate fingerprint."""
+    if len(text) <= limit * 3:
+        return text
+    third = len(text) // 3
+    return "\n\n".join([
+        text[:limit],
+        text[third:third + limit],
+        text[-limit:],
+    ])
+
+
+async def _book_fingerprint(
+    text: str,
     novel_id: str,
-    chapter_id: str,
-    chapter_title: str,
-    scene_id: str,
-    beat: dict[str, Any],
-) -> str:
-    beat_id = db.new_id("beat")
-    conn.execute(
-        """INSERT INTO beats(id, novel_id, chapter_id, scene_id, type, title, summary,
-             mechanism, template, excerpt, tags, intensity, position, source,
-             chapter_title, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (
-            beat_id, novel_id, chapter_id, scene_id, beat["type"], beat["title"],
-            beat["summary"], beat["mechanism"], beat["template"], beat["excerpt"],
-            db.json_dumps(beat.get("tags") or []), int(beat["intensity"]),
-            float(beat.get("position") or 0), beat.get("source", "rule"),
-            chapter_title, db.now(),
-        ),
+) -> tuple[dict[str, Any] | None, list[float], str]:
+    """Return (duplicate_info, vector, model). Empty vector if unavailable."""
+    sample = _book_sample(text)
+    vectors, model = await embedding.embed_texts([sample])
+    vector = vectors[0] if vectors else []
+    if not vector:
+        return None, [], model
+
+    with db.db() as conn:
+        rows = conn.execute(
+            """SELECT e.owner_id, e.vector FROM embeddings e
+               WHERE e.owner_type='novel' AND e.model=? AND e.owner_id<>?""",
+            (model, novel_id),
+        ).fetchall()
+        db.save_embedding(conn, "novel", novel_id, model, vector)
+
+    if not rows:
+        return None, vector, model
+
+    import numpy as np
+
+    matrix = np.array([unpack_vector(r["vector"]) for r in rows], dtype="float32")
+    sims = matrix @ np.asarray(vector, dtype="float32")
+    best = int(sims.argmax())
+    similarity = float(sims[best])
+    try:
+        threshold = float(os.environ.get("NOVELBUDDY_DUPLICATE_THRESHOLD", "0.97"))
+    except ValueError:
+        threshold = 0.97
+    if similarity >= threshold:
+        return {
+            "duplicate_of": rows[best]["owner_id"],
+            "similarity": round(similarity, 4),
+        }, vector, model
+    return None, vector, model
+
+
+def _plot_sample(text: str, limit: int = 4000) -> str:
+    if len(text) <= limit * 3:
+        return text
+    third = len(text) // 3
+    return "\n\n".join([text[:limit], text[third:third + limit], text[-limit:]])
+
+
+async def llm_plot_synopsis(novel_title: str, text: str) -> str:
+    content = await llm.chat_role(
+        "summary",
+        [
+            {"role": "system", "content": "你是网文编辑，只输出一段话，不输出分析。"},
+            {"role": "user", "content": f"""用 80-120 字概括《{novel_title}》的核心故事：
+主角是谁、目标是什么、主要阻碍是什么、关键转折是什么、最终结局是什么。
+只输出概括，不要分点，不要解释。
+
+正文采样：
+{_plot_sample(text)}"""},
+        ],
+        temperature=0.1,
+        max_tokens=300,
     )
-    token_source = " ".join([
-        beat["title"], beat["summary"], beat["mechanism"], beat["template"],
-        " ".join(beat.get("tags") or []), type_name(beat["type"]),
-        beat.get("excerpt", ""),
-    ])
-    db.sync_beat_fts(conn, beat_id, fts_text(token_source))
-    embedding_text = " ".join([
-        type_name(beat["type"]), beat["title"], beat["summary"],
-        beat["mechanism"], beat["template"], " ".join(beat.get("tags") or []),
-    ])
-    db.save_embedding(conn, "beat", beat_id, EMBED_MODEL, local_embedding(embedding_text))
-    return beat_id
+    return truncate(content.strip(), 240)
+
+
+async def _plot_fingerprint(
+    novel_title: str,
+    text: str,
+    novel_id: str,
+    synopsis: str | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Plot-level clone detection: cheap synopsis -> embedding -> compare."""
+    if not synopsis:
+        synopsis = await llm_plot_synopsis(novel_title, text)
+    if len(synopsis) < 20:
+        return None, synopsis
+    vectors, model = await embedding.embed_texts([synopsis])
+    vector = vectors[0] if vectors else []
+    if not vector:
+        return None, synopsis
+    with db.db() as conn:
+        rows = conn.execute(
+            """SELECT e.owner_id, e.vector FROM embeddings e
+               WHERE e.owner_type='plot' AND e.model=? AND e.owner_id<>?""",
+            (model, novel_id),
+        ).fetchall()
+        db.save_embedding(conn, "plot", novel_id, model, vector)
+    if not rows:
+        return None, synopsis
+
+    import numpy as np
+
+    matrix = np.array([unpack_vector(r["vector"]) for r in rows], dtype="float32")
+    sims = matrix @ np.asarray(vector, dtype="float32")
+    best = int(sims.argmax())
+    similarity = float(sims[best])
+    try:
+        threshold = float(os.environ.get("NOVELBUDDY_PLOT_THRESHOLD", "0.93"))
+    except ValueError:
+        threshold = 0.93
+    if similarity >= threshold:
+        return {
+            "duplicate_of": rows[best]["owner_id"],
+            "similarity": round(similarity, 4),
+            "engine": "duplicate-plot",
+            "plot_synopsis": synopsis,
+        }, synopsis
+    return None, synopsis
+
+
+async def llm_triage_chapters(
+    novel_title: str,
+    chapters: list[dict[str, Any]],
+) -> set[int]:
+    """Recall-oriented pre-filter: drop only clearly low-signal chapters."""
+    total = len(chapters)
+    if total <= 4:
+        return set(range(total))
+    keep: set[int] = set()
+    batch_size = 10
+    for start in range(0, total, batch_size):
+        batch = chapters[start:start + batch_size]
+        blocks = []
+        for i, ch in enumerate(batch):
+            content = ch["content"]
+            probe = content[:300]
+            if len(content) > 600:
+                probe += "\n……\n" + content[-300:]
+            blocks.append(f"【{start + i}】标题：{ch['title']}\n{probe}")
+        try:
+            raw = await llm.chat_role(
+                "triage",
+                [
+                    {"role": "system", "content": "你是网文编辑，只输出 JSON 数组。"},
+                    {"role": "user", "content": f"""判断下面每一章是否可能包含完整“桥段”：
+有压制/危机、有一次反转或亮底牌、有旁观反应或结果。
+这是召回式预筛：不确定就 keep=true，不要漏掉。
+只输出 JSON 数组，每章一项：{{"index": 章号, "keep": true/false}}。
+
+{chr(10).join(blocks)}"""},
+                ],
+                temperature=0,
+                max_tokens=500,
+            )
+            items = llm.parse_json_array(raw)
+        except Exception:
+            items = []
+        decisions: dict[int, bool] = {}
+        for item in items:
+            try:
+                idx = int(item.get("index"))
+            except (TypeError, ValueError):
+                continue
+            decisions[idx] = bool(item.get("keep"))
+        for idx in range(start, start + len(batch)):
+            if decisions.get(idx, True):
+                keep.add(idx)
+    # Guard against an over-aggressive model call: keep everything if it drops
+    # more than 80% of the book.
+    if len(keep) < total * 0.2:
+        return set(range(total))
+    return keep
+
+
+def _duplicate_result(novel_id: str, info: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "novel_id": novel_id,
+        "chapters": 0,
+        "beats": 0,
+        "stories": 0,
+        "characters": 0,
+        "cards": 0,
+        "kinds": {"trope": 0, "story": 0, "character": 0},
+        "types": {},
+        "candidates": 0,
+        "selected": 0,
+        "deduped": 0,
+        "trope_budget": 0,
+        "avg_quality": 0,
+        "role_map": {},
+        "llm_used": False,
+        "llm_failed": False,
+        "engine": "duplicate",
+        "skipped": True,
+        **info,
+    }
 
 
 async def extract_novel(
@@ -496,6 +2065,67 @@ async def extract_novel(
     *,
     use_llm: bool = True,
     progress: Progress = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Public entry: resumable pipeline with per-model token accounting."""
+    with usage.track() as tracker:
+        try:
+            result = await _extract_novel(
+                novel_id,
+                use_llm=use_llm,
+                progress=progress,
+                should_cancel=should_cancel,
+                tracker=tracker,
+            )
+        except BaseException as exc:
+            snapshot = usage.snapshot(tracker)
+            try:
+                extract_state.set_usage(novel_id, snapshot)
+            except Exception:
+                pass
+            try:
+                setattr(exc, "usage_snapshot", snapshot)
+            except Exception:
+                pass
+            raise
+    result["usage"] = usage.snapshot(tracker)
+    return result
+
+
+def _records_from_state(
+    chapters: list[dict[str, Any]],
+    chapter_state: dict[str, Any],
+) -> list[dict[str, Any]]:
+    total = max(1, len(chapters))
+    records: list[dict[str, Any]] = []
+    for ci, chapter in enumerate(chapters):
+        entry = chapter_state.get(str(ci))
+        if not entry:
+            continue
+        scenes_text = split_scenes(chapter["content"])
+        scenes = [
+            {"id": s["id"], "index": int(s.get("index", 0))}
+            for s in (entry.get("scenes") or [])
+            if 0 <= int(s.get("index", -1)) < len(scenes_text)
+        ]
+        records.append({
+            "id": entry["chapter_id"],
+            "title": chapter["title"],
+            "idx": ci,
+            "content": chapter["content"],
+            "scenes": scenes,
+            "position": round((ci + 1) / total, 3),
+        })
+    return records
+
+
+async def _extract_novel(
+    novel_id: str,
+    *,
+    use_llm: bool = True,
+    progress: Progress = None,
+    should_cancel: Callable[[], bool] | None = None,
+    tracker: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     settings = llm.resolve_llm()
     llm_ready = use_llm and settings.enabled
@@ -504,127 +2134,544 @@ async def extract_novel(
         if progress:
             progress(p, msg)
 
+    def check_cancel() -> None:
+        if should_cancel and should_cancel():
+            raise ExtractionCancelled("已取消拆解")
+
+    async def cancellable(coro):
+        """Let cancellation interrupt an in-flight model call promptly."""
+        if not should_cancel:
+            return await coro
+        task = asyncio.ensure_future(coro)
+        finished = False
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=1.5)
+                if task in done:
+                    finished = True
+                    return task.result()
+                if should_cancel():
+                    raise ExtractionCancelled("已取消拆解")
+        finally:
+            if not finished and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+
     report(0.02, "读取全文")
     with db.db() as conn:
         novel = db.row(conn.execute("SELECT * FROM novels WHERE id=?", (novel_id,)).fetchone())
-        if not novel:
-            raise ValueError("novel not found")
-        conn.execute("DELETE FROM beats_fts WHERE beat_id IN (SELECT id FROM beats WHERE novel_id=?)", (novel_id,))
-        conn.execute("DELETE FROM beats WHERE novel_id=?", (novel_id,))
-        conn.execute("DELETE FROM scenes WHERE novel_id=?", (novel_id,))
-        conn.execute("DELETE FROM chapters WHERE novel_id=?", (novel_id,))
-        conn.execute("DELETE FROM embeddings WHERE owner_type='beat' AND owner_id NOT IN (SELECT id FROM beats)")
+    if not novel:
+        raise ValueError("novel not found")
 
-    text = novel["content"]
+    text = novel["content"] or ""
+    report(0.03, "检测重复书目")
+    duplicate, _, _ = await _book_fingerprint(text, novel_id)
+    if duplicate:
+        with db.db() as conn:
+            conn.execute(
+                "UPDATE novels SET status='ready', updated_at=? WHERE id=?",
+                (db.now(), novel_id),
+            )
+        extract_state.clear(novel_id)
+        report(1.0, "重复书目，已跳过")
+        return _duplicate_result(novel_id, duplicate)
+
     chapters = split_chapters(text)
     if not chapters:
         raise ValueError("正文为空，无法拆解")
 
     total_chapters = len(chapters)
-    beat_count = 0
-    type_counts: dict[str, int] = {}
-    llm_used = False
-    llm_failed = False
+    total_chars = max(1, len(text))
+    signature = extract_state.signature_for(text, use_llm)
+    state = extract_state.load(novel_id, signature)
+    resumed = state is not None
+    if state is None:
+        state = {
+            "v": 1,
+            "use_llm": bool(use_llm),
+            "plot_checked": False,
+            "plot_synopsis": "",
+            "triage_kept": None,
+            "characters": None,
+            "role_map": {},
+            "chapters": {},
+            "stories": {},
+            "base_published": False,
+            "stories_published": False,
+            "characters_published": False,
+            "deduped": 0,
+            "llm_used": False,
+            "llm_failed": False,
+        }
+    for key, default in (
+        ("plot_checked", False),
+        ("plot_synopsis", ""),
+        ("triage_kept", None),
+        ("characters", None),
+        ("role_map", {}),
+        ("chapters", {}),
+        ("stories", {}),
+        ("base_published", False),
+        ("stories_published", False),
+        ("characters_published", False),
+        ("deduped", 0),
+        ("llm_used", False),
+        ("llm_failed", False),
+    ):
+        state.setdefault(key, default)
+    state["v"] = 1
+    state["use_llm"] = bool(use_llm)
+    state["total_chapters"] = total_chapters
 
-    for ci, chapter in enumerate(chapters):
-        chapter_title = chapter["title"]
-        report(0.05 + 0.85 * (ci / max(1, total_chapters)), f"拆解 {chapter_title}")
-        scenes_text = split_scenes(chapter["content"])
-        if not scenes_text:
-            continue
+    def save_state() -> None:
+        if tracker is not None:
+            state["usage"] = usage.snapshot(tracker)
+        extract_state.save(novel_id, signature, state)
 
-        chapter_id = db.new_id("chap")
-        with db.db() as conn:
-            conn.execute(
-                "INSERT INTO chapters(id, novel_id, idx, title, content, word_count) VALUES (?,?,?,?,?,?)",
-                (chapter_id, novel_id, ci, chapter_title, chapter["content"], word_count(chapter["content"])),
-            )
-            scene_rows = []
-            for si, stext in enumerate(scenes_text):
-                sid = db.new_id("scene")
-                conn.execute(
-                    "INSERT INTO scenes(id, chapter_id, novel_id, idx, text, word_count) VALUES (?,?,?,?,?,?)",
-                    (sid, chapter_id, novel_id, si, stext, word_count(stext)),
-                )
-                scene_rows.append({"id": sid, "index": si, "text": stext})
+    save_state()
 
-        rule_beats: dict[int, list[dict[str, Any]]] = {}
-        for si, stext in enumerate(scenes_text):
-            cands = detect_rule_beats(
-                stext,
-                chapter_idx=ci,
-                scene_idx=si,
-                scene_count=len(scenes_text),
-                is_chapter_end=(si == len(scenes_text) - 1),
-                chapter_title=chapter_title,
-            )
-            if cands:
-                rule_beats[si] = cands
-
-        llm_beats: dict[int, list[dict[str, Any]]] = {}
-        if llm_ready:
+    plot_synopsis = state.get("plot_synopsis") or ""
+    if llm_ready and os.environ.get("NOVELBUDDY_PLOT_FINGERPRINT", "1") != "0":
+        if not state.get("plot_checked"):
+            report(0.04, "生成剧情指纹")
+            check_cancel()
+            plot_duplicate = None
             try:
-                payload = [
-                    {
-                        "index": si,
-                        "text": stext,
-                        "position": round((si + 1) / len(scenes_text), 3),
-                    }
-                    for si, stext in enumerate(scenes_text)
-                ]
-                extracted = await llm_extract_chapter(novel["title"], chapter_title, payload)
-                llm_beats = _group_by_scene(extracted, scenes_text)
-                llm_used = llm_used or bool(extracted)
+                plot_duplicate, plot_synopsis = await cancellable(
+                    _plot_fingerprint(
+                        novel["title"], text, novel_id, synopsis=plot_synopsis or None
+                    )
+                )
+            except ExtractionCancelled:
+                raise
             except Exception:
-                llm_failed = True
-                llm_beats = {}
+                plot_duplicate = None
+            state["plot_checked"] = True
+            state["plot_synopsis"] = plot_synopsis or ""
+            save_state()
+            if plot_duplicate:
+                with db.db() as conn:
+                    conn.execute(
+                        "UPDATE novels SET status='ready', synopsis=?, updated_at=? WHERE id=?",
+                        (plot_synopsis, db.now(), novel_id),
+                    )
+                extract_state.clear(novel_id)
+                report(1.0, "疑似同构书目，已跳过")
+                return _duplicate_result(novel_id, plot_duplicate)
 
-        # One card per beat type per chapter: a card is a reusable structure,
-        # not a sentence-level tag. Keep the strongest instance.
-        candidates: list[tuple[int, dict, dict]] = []
-        for si, srow in enumerate(scene_rows):
-            chosen = llm_beats.get(si) or rule_beats.get(si) or []
-            for beat in chosen[:2]:
+    if state.get("triage_kept") is None:
+        triage_kept = set(range(total_chapters))
+        if llm_ready and os.environ.get("NOVELBUDDY_TRIAGE", "1") != "0":
+            report(0.05, "章节预筛")
+            check_cancel()
+            try:
+                triage_kept = await cancellable(
+                    llm_triage_chapters(novel["title"], chapters)
+                )
+            except ExtractionCancelled:
+                raise
+            except Exception:
+                triage_kept = set(range(total_chapters))
+        state["triage_kept"] = sorted(int(x) for x in triage_kept)
+        save_state()
+    else:
+        triage_kept = {int(x) for x in (state.get("triage_kept") or [])}
+    triage_skipped = total_chapters - len(triage_kept)
+
+    if state.get("characters") is None:
+        role_map: dict[str, str] = {}
+        character_cards: list[dict[str, Any]] = []
+        if llm_ready:
+            report(0.07, "识别角色与角色映射")
+            check_cancel()
+            try:
+                char_result = await cancellable(
+                    llm_character_cards(novel["title"], text, chapters)
+                )
+                character_cards = char_result.get("cards") or []
+                role_map = char_result.get("roles") or {}
+            except ExtractionCancelled:
+                raise
+            except Exception as exc:
+                state["llm_failed"] = True
+                save_state()
+                raise ExtractionPaused(
+                    f"识别角色失败：{str(exc)[:160]}；进度已保存，可稍后继续拆解"
+                ) from exc
+            if character_cards:
+                state["llm_used"] = True
+        state["characters"] = character_cards
+        state["role_map"] = role_map
+        save_state()
+    else:
+        character_cards = state.get("characters") or []
+        role_map = state.get("role_map") or {}
+
+    chapter_state: dict[str, Any] = state["chapters"]
+    if not state.get("base_published"):
+        failed_chapters: list[int] = []
+        consecutive_failures = 0
+        max_failures = _env_int("NOVELBUDDY_MAX_CHAPTER_FAILURES", 3)
+        for ci, chapter in enumerate(chapters):
+            key = str(ci)
+            if key in chapter_state:
+                continue
+            check_cancel()
+            chapter_title = chapter["title"]
+            report(
+                0.08 + 0.50 * (ci / max(1, total_chapters)),
+                f"拆解 {chapter_title}（{ci + 1}/{total_chapters}）",
+            )
+            scenes_text = split_scenes(chapter["content"])
+            if not scenes_text:
+                continue
+
+            chapter_id = db.new_id("chap")
+            scene_rows = [
+                {"id": db.new_id("scene"), "index": si}
+                for si in range(len(scenes_text))
+            ]
+
+            if llm_ready and ci not in triage_kept:
+                chapter_state[key] = {
+                    "chapter_id": chapter_id,
+                    "title": chapter_title,
+                    "scenes": scene_rows,
+                    "beats": [],
+                    "skipped": True,
+                }
+                save_state()
+                continue
+
+            rule_cands: list[dict[str, Any]] = []
+            if not llm_ready:
+                for si, stext in enumerate(scenes_text):
+                    spans = [(si, stext)]
+                    if si + 1 < len(scenes_text):
+                        spans.append((si, stext + "\n\n" + scenes_text[si + 1]))
+                    for start, window_text in spans:
+                        end = start + (1 if window_text != stext else 0)
+                        cands = detect_rule_beats(
+                            window_text,
+                            chapter_idx=ci,
+                            scene_idx=start,
+                            scene_count=len(scenes_text),
+                            is_chapter_end=(end == len(scenes_text) - 1),
+                            chapter_title=chapter_title,
+                        )
+                        for b in cands:
+                            b["_scene_idx"] = _scene_for_excerpt(b, start, end, scenes_text)
+                            rule_cands.append(b)
+
+            llm_beats: dict[int, list[dict[str, Any]]] = {}
+            if llm_ready:
+                check_cancel()
+                try:
+                    payload = [
+                        {
+                            "index": si,
+                            "text": stext,
+                            "position": round((si + 1) / len(scenes_text), 3),
+                        }
+                        for si, stext in enumerate(scenes_text)
+                    ]
+                    extracted = await cancellable(
+                        llm_extract_chapter(
+                            novel["title"], chapter_title, payload, role_map
+                        )
+                    )
+                    llm_beats = _group_by_scene(extracted, scenes_text)
+                    if extracted:
+                        state["llm_used"] = True
+                    consecutive_failures = 0
+                except ExtractionCancelled:
+                    raise
+                except Exception as exc:
+                    state["llm_failed"] = True
+                    failed_chapters.append(ci)
+                    consecutive_failures += 1
+                    save_state()
+                    if consecutive_failures >= max_failures:
+                        raise ExtractionPaused(
+                            f"连续 {consecutive_failures} 章模型调用失败："
+                            f"{str(exc)[:140]}；已保存进度，可继续拆解"
+                        ) from exc
+                    continue
+
+            chapter_candidates: list[dict[str, Any]] = list(rule_cands)
+            for si, items in llm_beats.items():
+                for beat in items:
+                    beat["_scene_idx"] = si
+                    chapter_candidates.append(beat)
+
+            best: dict[str, dict[str, Any]] = {}
+            for beat in chapter_candidates:
+                si = max(0, min(len(scene_rows) - 1, int(beat.get("_scene_idx") or 0)))
+                srow = scene_rows[si]
+                beat["chapter_id"] = chapter_id
+                beat["chapter_title"] = chapter_title
+                beat["scene_id"] = srow["id"]
                 beat["position"] = round(
                     (ci + (si + 1) / max(1, len(scene_rows))) / max(1, total_chapters),
                     3,
                 )
-                candidates.append((si, srow, beat))
+                rank = (
+                    float(beat.get("quality") or 0),
+                    int(beat["intensity"]),
+                    float(beat.get("score") or 0),
+                )
+                prev = best.get(beat["type"])
+                if prev is None or rank > (
+                    float(prev.get("quality") or 0),
+                    int(prev["intensity"]),
+                    float(prev.get("score") or 0),
+                ):
+                    best[beat["type"]] = beat
+            chapter_state[key] = {
+                "chapter_id": chapter_id,
+                "title": chapter_title,
+                "scenes": scene_rows,
+                "beats": list(best.values()),
+            }
+            save_state()
 
-        best: dict[str, tuple[tuple, int, dict, dict]] = {}
-        for si, srow, beat in candidates:
-            rank = (int(beat["intensity"]), float(beat.get("score") or 0))
-            key = beat["type"]
-            if key not in best or rank > best[key][0]:
-                best[key] = (rank, si, srow, beat)
+        if failed_chapters:
+            save_state()
+            raise ExtractionPaused(
+                f"有 {len(failed_chapters)} 章拆解失败（如第 {failed_chapters[0] + 1} 章），"
+                "其余进度已保存，可继续拆解"
+            )
 
+    candidates: list[dict[str, Any]] = []
+    for ci in range(total_chapters):
+        entry = chapter_state.get(str(ci)) or {}
+        candidates.extend(entry.get("beats") or [])
+
+    selected, budget = select_trope_cards(candidates, word_count(text))
+    if not state.get("base_published"):
+        report(0.58, f"精选桥段卡：{len(candidates)} 个候选中去重、评级")
+        report(0.6, "与存量知识做向量去重")
+        trope_pairs, trope_model = await _vector_dedupe(selected, "trope", novel_id)
+        deduped = int(state.get("deduped") or 0) + (len(selected) - len(trope_pairs))
         with db.db() as conn:
-            for _, _si, srow, beat in sorted(best.values(), key=lambda x: x[1]):
-                _insert_beat(conn, novel_id, chapter_id, chapter_title, srow["id"], beat)
-                beat_count += 1
-                type_counts[type_name(beat["type"])] = type_counts.get(type_name(beat["type"]), 0) + 1
+            old_rows = conn.execute(
+                "SELECT id FROM beats WHERE novel_id=?", (novel_id,)
+            ).fetchall()
+            for r in old_rows:
+                conn.execute("DELETE FROM beats_fts WHERE beat_id=?", (r["id"],))
+                conn.execute(
+                    "DELETE FROM embeddings WHERE owner_type='beat' AND owner_id=?",
+                    (r["id"],),
+                )
+            conn.execute("DELETE FROM beats WHERE novel_id=?", (novel_id,))
+            conn.execute("DELETE FROM scenes WHERE novel_id=?", (novel_id,))
+            conn.execute("DELETE FROM chapters WHERE novel_id=?", (novel_id,))
+            for ci, chapter in enumerate(chapters):
+                entry = chapter_state.get(str(ci))
+                if not entry:
+                    continue
+                scenes_text = split_scenes(chapter["content"])
+                conn.execute(
+                    "INSERT INTO chapters(id, novel_id, idx, title, content, word_count)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (entry["chapter_id"], novel_id, ci, chapter["title"],
+                     chapter["content"], word_count(chapter["content"])),
+                )
+                for s in entry.get("scenes") or []:
+                    si = int(s.get("index", 0))
+                    stext = scenes_text[si] if 0 <= si < len(scenes_text) else ""
+                    conn.execute(
+                        "INSERT INTO scenes(id, chapter_id, novel_id, idx, text, word_count)"
+                        " VALUES (?,?,?,?,?,?)",
+                        (s["id"], entry["chapter_id"], novel_id, si, stext, word_count(stext)),
+                    )
+            for card, vec in trope_pairs:
+                _insert_card(
+                    conn, novel_id, card.get("chapter_id"), card.get("chapter_title", ""),
+                    card.get("scene_id"), card, kind="trope",
+                    vector=vec, embed_model=trope_model,
+                )
+            conn.execute(
+                "DELETE FROM embeddings WHERE owner_type='beat'"
+                " AND owner_id NOT IN (SELECT id FROM beats)"
+            )
+        state["base_published"] = True
+        state["deduped"] = deduped
+        save_state()
 
-    synopsis = novel.get("synopsis") or ""
+    report(0.66, "生成故事卡")
+    chapter_records = _records_from_state(chapters, chapter_state)
+    detected_names = _detect_names(text)
+    main_name = detected_names[0] if detected_names else ""
+    arcs = _build_arcs(chapter_records, total_chars)
+    story_state: dict[str, Any] = state["stories"]
+    consecutive_story_failures = 0
+    max_story_failures = _env_int("NOVELBUDDY_MAX_STORY_FAILURES", 3)
+    failed_arcs: list[int] = []
+    for ai, arc in enumerate(arcs):
+        if not arc:
+            continue
+        key = str(ai)
+        if key in story_state:
+            continue
+        check_cancel()
+        report(0.66 + 0.16 * (ai / max(1, len(arcs))), f"生成故事卡：{arc[0]['title']}")
+        arc_cards = _arc_cards(arc, selected)
+        if not (llm_ready and arc_cards):
+            story_state[key] = None
+            save_state()
+            continue
+        card: dict[str, Any] | None = None
+        digest = _chapter_digest(arc, arc_cards)
+        try:
+            card = await cancellable(
+                llm_story_card(novel["title"], arc, arc_cards, main_name, role_map)
+            )
+            if card:
+                card = await cancellable(llm_story_review(card, digest, main_name))
+                if card:
+                    _anonymize_story(card, role_map)
+                    state["llm_used"] = True
+            consecutive_story_failures = 0
+        except ExtractionCancelled:
+            raise
+        except Exception:
+            state["llm_failed"] = True
+            consecutive_story_failures += 1
+            failed_arcs.append(ai)
+            save_state()
+            if consecutive_story_failures >= max_story_failures:
+                raise ExtractionPaused("生成故事卡连续失败；进度已保存，可稍后继续拆解")
+            continue
+        story_state[key] = card
+        save_state()
+    for ai in failed_arcs:
+        story_state[str(ai)] = None
+    if failed_arcs:
+        save_state()
+
+    if not state.get("stories_published"):
+        story_cards = [
+            story_state[str(i)]
+            for i in range(len(arcs))
+            if story_state.get(str(i))
+        ]
+        story_cards = [c for c in story_cards if c["quality"] >= STORY_MIN_QUALITY]
+        story_cards = _dedupe_story_cards(story_cards)[:MAX_STORY_CARDS]
+        story_pairs, story_model = await _vector_dedupe(story_cards, "story", novel_id)
+        deduped = int(state.get("deduped") or 0) + (len(story_cards) - len(story_pairs))
+        with db.db() as conn:
+            old_rows = conn.execute(
+                "SELECT id FROM beats WHERE novel_id=? AND kind='story'", (novel_id,)
+            ).fetchall()
+            for r in old_rows:
+                conn.execute("DELETE FROM beats_fts WHERE beat_id=?", (r["id"],))
+                conn.execute(
+                    "DELETE FROM embeddings WHERE owner_type='beat' AND owner_id=?",
+                    (r["id"],),
+                )
+                conn.execute("DELETE FROM beats WHERE id=?", (r["id"],))
+            for card, vec in story_pairs:
+                _insert_card(
+                    conn, novel_id, None, card.get("chapter_title", ""), None, card,
+                    kind="story", vector=vec, embed_model=story_model,
+                )
+        state["stories_published"] = True
+        state["deduped"] = deduped
+        save_state()
+
+    report(0.84, "整理人设卡")
+    if not state.get("characters_published"):
+        character_cards = _dedupe_character_cards(character_cards)
+        character_cards = [
+            c for c in character_cards if c["quality"] >= CHARACTER_MIN_QUALITY
+        ][:MAX_CHARACTER_CARDS]
+        character_pairs, character_model = await _vector_dedupe(
+            character_cards, "character", novel_id
+        )
+        deduped = int(state.get("deduped") or 0) + (
+            len(character_cards) - len(character_pairs)
+        )
+        with db.db() as conn:
+            old_rows = conn.execute(
+                "SELECT id FROM beats WHERE novel_id=? AND kind='character'", (novel_id,)
+            ).fetchall()
+            for r in old_rows:
+                conn.execute("DELETE FROM beats_fts WHERE beat_id=?", (r["id"],))
+                conn.execute(
+                    "DELETE FROM embeddings WHERE owner_type='beat' AND owner_id=?",
+                    (r["id"],),
+                )
+                conn.execute("DELETE FROM beats WHERE id=?", (r["id"],))
+            for card, vec in character_pairs:
+                _insert_card(
+                    conn, novel_id, None, "", None, card, kind="character",
+                    vector=vec, embed_model=character_model,
+                )
+        state["characters_published"] = True
+        state["deduped"] = deduped
+        save_state()
+
+    synopsis = plot_synopsis or novel.get("synopsis") or ""
     if not synopsis and chapters:
         first = re.sub(r"\s+", " ", chapters[0]["content"])
         synopsis = truncate(first, 140)
 
     with db.db() as conn:
         conn.execute(
-            "UPDATE novels SET word_count=?, synopsis=?, status='ready', updated_at=? WHERE id=?",
-            (word_count(text), synopsis, db.now(), novel_id),
+            "UPDATE novels SET word_count=?, synopsis=?, role_map=?, status='ready', updated_at=? WHERE id=?",
+            (word_count(text), synopsis, db.json_dumps(role_map), db.now(), novel_id),
         )
+        kind_rows = conn.execute(
+            "SELECT kind, COUNT(*) c FROM beats WHERE novel_id=? GROUP BY kind", (novel_id,)
+        ).fetchall()
+        kind_counts = {"trope": 0, "story": 0, "character": 0}
+        for r in kind_rows:
+            if r["kind"] in kind_counts:
+                kind_counts[r["kind"]] = int(r["c"])
+        avg_row = conn.execute(
+            "SELECT AVG(quality) AS q FROM beats WHERE novel_id=?", (novel_id,)
+        ).fetchone()
+        type_rows = conn.execute(
+            "SELECT type, COUNT(*) c FROM beats WHERE novel_id=? AND kind='trope' GROUP BY type",
+            (novel_id,),
+        ).fetchall()
+
+    avg_quality = round(float(avg_row["q"] or 0), 1) if avg_row else 0.0
+    type_counts = {type_name(r["type"]): int(r["c"]) for r in type_rows}
+    all_cards = sum(kind_counts.values())
+    llm_used = bool(state.get("llm_used")) or any(
+        c.get("source") == "llm" for c in candidates
+    )
+    deduped = int(state.get("deduped") or 0)
 
     report(1.0, "拆解完成")
-    return {
+    result = {
         "novel_id": novel_id,
         "chapters": total_chapters,
-        "beats": beat_count,
+        "beats": kind_counts["trope"],
+        "stories": kind_counts["story"],
+        "characters": kind_counts["character"],
+        "cards": all_cards,
+        "kinds": kind_counts,
         "types": type_counts,
+        "candidates": len(candidates),
+        "selected": len(selected),
+        "deduped": deduped,
+        "triage_skipped": triage_skipped,
+        "trope_budget": budget,
+        "avg_quality": avg_quality,
+        "role_map": role_map,
         "llm_used": llm_used,
-        "llm_failed": llm_failed,
-        "engine": "llm+rule" if llm_used else "rule",
+        "llm_failed": bool(state.get("llm_failed")),
+        "engine": "llm+role" if llm_used else "rule",
+        "resumed": resumed,
     }
+    extract_state.clear(novel_id)
+    return result
 
 
 def _group_by_scene(

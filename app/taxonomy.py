@@ -17,6 +17,7 @@ REACTION_CUES = [
     "哗然", "活见鬼", "头皮发麻", "噤若寒蝉", "死寂", "傻眼",
     "惊呆", "失态", "敬畏", "忌惮", "骇得", "惊骇", "愣住", "僵住",
     "脸色一变", "笑容僵", "笑意凝固", "倒吸冷气", "不敢置信",
+    "变色", "血色褪", "血色全无", "踉跄", "倒退", "后退", "全场死寂",
 ]
 
 # 被轻视的前置信号，打脸类必备的"压"。
@@ -24,6 +25,7 @@ SUPPRESS_CUES = [
     "嘲讽", "讥讽", "冷笑", "不屑", "废物", "蝼蚁", "也配", "找死",
     "羞辱", "轻视", "看不起", "嗤笑", "摇头", "失望", "退婚",
     "攀高枝", "乡巴佬", "穷酸", "癞蛤蟆", "不知天高地厚",
+    "刻薄", "贬低", "提鞋", "下跪", "逼他", "逼她", "逼迫", "羞辱他", "羞辱她",
 ]
 
 BEAT_TYPES: list[dict[str, Any]] = [
@@ -198,6 +200,83 @@ BEAT_TYPES: list[dict[str, Any]] = [
 
 BY_KEY: dict[str, dict[str, Any]] = {t["key"]: t for t in BEAT_TYPES}
 BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in BEAT_TYPES}
+
+
+# --------------------------------------------------------------------------
+# Card granularity
+# --------------------------------------------------------------------------
+
+CARD_KINDS: list[dict[str, Any]] = [
+    {
+        "key": "trope",
+        "name": "桥段卡",
+        "color": "#c0492f",
+        "description": "最小可复用的戏剧单元与情绪触发器，只在 1-3 章的局部完成一次"
+                       "「蓄力—突破—释放」，解决「这一章爽不爽」。",
+        "use": "写具体章节、抠爽点细节时调用",
+    },
+    {
+        "key": "story",
+        "name": "故事卡",
+        "color": "#3f6f8f",
+        "description": "多章剧情的叙事蓝图：起承转合有节拍、关键节点有画面、明暗双线"
+                       "强挂钩、事件结束有多维影响闭环。",
+        "use": "规划卷/多章大纲、设计剧情链条时调用",
+    },
+    {
+        "key": "character",
+        "name": "人设卡",
+        "color": "#5a7a2f",
+        "description": "不绑定具体剧情的抽象性格说明书：骨子里是什么人、遇事会怎么干，"
+                       "换一个故事仍然能直接套用。",
+        "use": "设计新人物、校准角色行为逻辑时调用",
+    },
+]
+
+CARD_KIND_BY_KEY: dict[str, dict[str, Any]] = {k["key"]: k for k in CARD_KINDS}
+
+# Standardized role vocabulary. Cards store roles, not real names, so a card
+# from one book can be reused in another without leaking its cast.
+ROLE_TOKENS: list[str] = [
+    "男主", "女主", "男反", "女反", "男主父母", "女主父母",
+    "配角1", "配角2", "配角3", "师父", "师兄", "师姐",
+    "反派手下", "路人", "系统/金手指",
+]
+
+ROLE_GUIDE = "、".join(ROLE_TOKENS)
+
+
+def resolve_role(value: str | None) -> str:
+    if not value:
+        return ""
+    value = value.strip()
+    if value in ROLE_TOKENS:
+        return value
+    for role in ROLE_TOKENS:
+        if value == role or value.startswith(role):
+            return role
+    return ""
+
+
+def card_kind_name(key: str) -> str:
+    return CARD_KIND_BY_KEY.get(key or "", {}).get("name", key or "卡片")
+
+
+def card_kind_color(key: str) -> str:
+    return CARD_KIND_BY_KEY.get(key or "", {}).get("color", "#7f7a6f")
+
+
+def resolve_kind(value: str | None) -> str | None:
+    """Accept a key ('trope') or Chinese name ('桥段卡' / '桥段')."""
+    if not value:
+        return None
+    value = value.strip()
+    if value in CARD_KIND_BY_KEY:
+        return value
+    for k in CARD_KINDS:
+        if value == k["name"] or value in k["name"]:
+            return k["key"]
+    return None
 
 # 类型之间常一起出现，用于抽取时"组合判定"和检索时的关联推荐。
 RELATED: dict[str, list[str]] = {

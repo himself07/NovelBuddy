@@ -9,8 +9,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import db
-from .taxonomy import BEAT_TYPES, BY_KEY, resolve_type, type_name
+from . import db, embedding
+from .taxonomy import (
+    BEAT_TYPES,
+    BY_KEY,
+    CARD_KINDS,
+    card_kind_color,
+    card_kind_name,
+    resolve_kind,
+    resolve_type,
+    type_name,
+)
 from .textproc import EMBED_DIM, cosine, fts_query, local_embedding, tokenize, truncate
 
 PRECISION_LABEL = {
@@ -50,12 +59,23 @@ def _expand_query(query: str) -> str:
 
 
 def _base_filters(
+    kind: str | None,
     beat_type: str | None,
     min_intensity: int,
+    min_quality: float,
     novel_id: str | None,
 ) -> tuple[str, list[Any]]:
-    conds = ["b.intensity >= ?"]
-    params: list[Any] = [int(min_intensity or 1)]
+    conds: list[str] = []
+    params: list[Any] = []
+    if kind:
+        conds.append("b.kind = ?")
+        params.append(kind)
+    if int(min_intensity or 0) > 0:
+        conds.append("b.intensity >= ?")
+        params.append(int(min_intensity))
+    if float(min_quality or 0) > 0:
+        conds.append("b.quality >= ?")
+        params.append(float(min_quality))
     meta = resolve_type(beat_type)
     if meta:
         conds.append("b.type = ?")
@@ -63,7 +83,7 @@ def _base_filters(
     if novel_id:
         conds.append("b.novel_id = ?")
         params.append(novel_id)
-    return " AND ".join(conds), params
+    return (" AND ".join(conds) or "1=1"), params
 
 
 def _hydrate(conn, ids: list[str]) -> dict[str, dict[str, Any]]:
@@ -77,8 +97,11 @@ def _hydrate(conn, ids: list[str]) -> dict[str, dict[str, Any]]:
     for r in conn.execute(sql, ids):
         d = db.row(r)
         if d:
-            d["type_name"] = type_name(d["type"])
-            d["type_color"] = BY_KEY.get(d["type"], {}).get("color", "#7f7a6f")
+            d["kind"] = d.get("kind") or "trope"
+            d["kind_name"] = card_kind_name(d["kind"])
+            d["kind_color"] = card_kind_color(d["kind"])
+            d["type_name"] = type_name(d["type"]) if d["kind"] == "trope" else d["kind_name"]
+            d["type_color"] = BY_KEY.get(d["type"], {}).get("color", d["kind_color"])
             out[d["id"]] = d
     return out
 
@@ -131,9 +154,6 @@ def _tier3(
     params: list[Any],
     limit: int,
 ) -> list[str]:
-    if not query:
-        return []
-    qvec = local_embedding(query, EMBED_DIM)
     candidate_ids = [
         r["id"] for r in conn.execute(
             f"SELECT b.id FROM beats b WHERE {conds}", params
@@ -141,10 +161,19 @@ def _tier3(
     ]
     if not candidate_ids:
         return []
-    vectors = db.load_embeddings(conn, "beat", "local-hash-384", candidate_ids)
-    scored = []
-    for bid, vec in vectors.items():
-        scored.append((bid, cosine(qvec, vec)))
+
+    qvec, model = embedding.embed_query_sync(query)
+    vectors = db.load_embeddings(conn, "beat", model, candidate_ids)
+    scored = [(bid, cosine(qvec, vec)) for bid, vec in vectors.items()]
+    if model != embedding.LOCAL_MODEL:
+        # Old cards may only have the local fallback vector.
+        missing = [bid for bid in candidate_ids if bid not in vectors]
+        if missing:
+            local_q = local_embedding(query, EMBED_DIM)
+            for bid, vec in db.load_embeddings(
+                conn, "beat", embedding.LOCAL_MODEL, missing
+            ).items():
+                scored.append((bid, cosine(local_q, vec) * 0.85))
     scored.sort(key=lambda kv: kv[1], reverse=True)
     return [bid for bid, score in scored[:limit] if score > 0.02]
 
@@ -152,8 +181,10 @@ def _tier3(
 def search(
     query: str = "",
     *,
+    kind: str | None = "trope",
     beat_type: str | None = None,
     min_intensity: int = 0,
+    min_quality: float = 0,
     precision: int = 2,
     limit: int = 8,
     novel_id: str | None = None,
@@ -161,7 +192,8 @@ def search(
     query = (query or "").strip()
     precision = max(1, min(3, int(precision or 2)))
     limit = max(1, min(30, int(limit or 8)))
-    conds, params = _base_filters(beat_type, min_intensity, novel_id)
+    kind = resolve_kind(kind) if kind else None
+    conds, params = _base_filters(kind, beat_type, min_intensity, min_quality, novel_id)
     label = PRECISION_LABEL[precision]
 
     with db.db() as conn:
@@ -188,7 +220,7 @@ def search(
         return {"query": query, "precision": precision, "label": label, "results": []}
 
     meta = resolve_type(beat_type)
-    if meta is None and query:
+    if meta is None and query and (kind in (None, "trope")):
         meta = next(
             (t for t in BEAT_TYPES
              if t["name"] in query or any(c in query for c in t["cues"])),
@@ -205,6 +237,7 @@ def search(
 
     for bid, beat in beats.items():
         s = scores.get(bid, 0.0)
+        s += float(beat.get("quality") or 0) * 0.002
         s += beat["intensity"] * 0.012
         if meta and beat["type"] == meta["key"]:
             s += 0.25
@@ -245,8 +278,11 @@ def get_beat(beat_id: str) -> dict[str, Any] | None:
         d = db.row(r)
         if not d:
             return None
-        d["type_name"] = type_name(d["type"])
-        d["type_color"] = BY_KEY.get(d["type"], {}).get("color", "#7f7a6f")
+        d["kind"] = d.get("kind") or "trope"
+        d["kind_name"] = card_kind_name(d["kind"])
+        d["kind_color"] = card_kind_color(d["kind"])
+        d["type_name"] = type_name(d["type"]) if d["kind"] == "trope" else d["kind_name"]
+        d["type_color"] = BY_KEY.get(d["type"], {}).get("color", d["kind_color"])
         scene = conn.execute("SELECT text FROM scenes WHERE id=?", (d.get("scene_id") or "",)).fetchone()
         d["scene_text"] = scene["text"] if scene else ""
         chapter = conn.execute("SELECT chapter_title FROM beats WHERE id=?", (beat_id,)).fetchone()
@@ -259,33 +295,98 @@ def stats() -> dict[str, Any]:
         novels = conn.execute(
             "SELECT COUNT(*) AS c FROM novels WHERE kind='kb'"
         ).fetchone()["c"]
-        beats = conn.execute("SELECT COUNT(*) AS c FROM beats").fetchone()["c"]
         scenes = conn.execute("SELECT COUNT(*) AS c FROM scenes").fetchone()["c"]
-        types = conn.execute(
-            "SELECT type, COUNT(*) AS c FROM beats GROUP BY type ORDER BY c DESC"
+        kind_rows = conn.execute(
+            "SELECT COALESCE(kind,'trope') AS kind, COUNT(*) AS c FROM beats GROUP BY kind"
         ).fetchall()
+        type_rows = conn.execute(
+            "SELECT type, COUNT(*) AS c FROM beats WHERE COALESCE(kind,'trope')='trope'"
+            " GROUP BY type ORDER BY c DESC"
+        ).fetchall()
+        avg_quality = conn.execute(
+            "SELECT AVG(quality) AS q FROM beats WHERE quality > 0"
+        ).fetchone()["q"]
+    kind_counts = {r["kind"]: r["c"] for r in kind_rows}
+    total = sum(kind_counts.values())
     return {
         "novels": novels,
-        "beats": beats,
+        "beats": kind_counts.get("trope", 0),
+        "stories": kind_counts.get("story", 0),
+        "characters": kind_counts.get("character", 0),
+        "cards": total,
         "scenes": scenes,
+        "avg_quality": round(float(avg_quality or 0), 1),
+        "kinds": [
+            {"key": k["key"], "name": k["name"], "color": k["color"],
+             "count": kind_counts.get(k["key"], 0)}
+            for k in CARD_KINDS
+        ],
         "types": [
             {"key": r["type"], "name": type_name(r["type"]), "count": r["c"]}
-            for r in types
+            for r in type_rows
         ],
     }
 
 
-def format_cards(results: list[dict[str, Any]], *, with_excerpt: bool = True) -> str:
-    if not results:
-        return "知识库中没有命中的爽点。可以换个说法，或先用「导入拆书」添加参考作品。"
-    lines = []
-    for i, b in enumerate(results, 1):
-        head = f"{i}. 【{b['type_name']}｜强度 {b['intensity']}/5｜《{b.get('novel_title','')}》{b.get('chapter_title','')}】{b['title']}"
-        lines.append(head)
-        lines.append(f"   概要：{b['summary']}")
-        lines.append(f"   机制：{b['mechanism']}")
-        lines.append(f"   模板：{b['template']}")
+def _format_card(b: dict[str, Any], index: int, *, with_excerpt: bool = True) -> list[str]:
+    kind = b.get("kind") or "trope"
+    payload = b.get("payload") or {}
+    quality = b.get("quality") or 0
+    head = (
+        f"{index}. 【{b.get('kind_name') or card_kind_name(kind)}"
+        f"{'｜' + b['type_name'] if kind == 'trope' else ''}"
+        f"｜质量 {quality:g}｜《{b.get('novel_title','')}》{b.get('chapter_title','')}】{b['title']}"
+    )
+    lines = [head]
+    if kind == "story":
+        lines.append(f"   故事梗概：{b['summary']}")
+        for si, step in enumerate(payload.get("steps") or [], 1):
+            lines.append(f"   剧情{si}·{step.get('title','')}：{step.get('description','')}")
+            for sub in step.get("substeps") or []:
+                lines.append(f"      - {sub}")
+        lines_obj = payload.get("lines") or {}
+        if lines_obj.get("bright") or lines_obj.get("dark"):
+            lines.append(f"   明线：{lines_obj.get('bright','')}")
+            lines.append(f"   暗线：{lines_obj.get('dark','')}")
+        impact = payload.get("impact") or {}
+        for label, key in (("角色影响", "characters"), ("剧情影响", "plot"), ("格局影响", "world")):
+            if impact.get(key):
+                lines.append(f"   {label}：{impact[key]}")
+    elif kind == "character":
+        lines.append(f"   一句话：{b['summary']}")
+        if payload.get("contrast"):
+            lines.append(f"   反差：{payload['contrast']}")
+        for label, key in (("图什么", "wants"), ("不干啥", "avoids"), ("有啥毛病", "flaws"),
+                           ("说话", "speech"), ("办事", "action"), ("在书里干啥用", "usage")):
+            if payload.get(key):
+                lines.append(f"   {label}：{payload[key]}")
+        traits = payload.get("traits") or []
+        if traits:
+            lines.append(f"   性格：{'、'.join(traits)}")
+        if with_excerpt and payload.get("evidence"):
+            lines.append(f"   原文佐证：「{truncate(payload['evidence'][0], 100)}」")
+    else:
+        lines.append(f"   桥段梗概：{b['summary']}")
+        if payload.get("hook"):
+            lines.append(f"   情绪钩子：{payload['hook']}")
+        if payload.get("conflict"):
+            lines.append(f"   核心冲突：{payload['conflict']}")
+        if payload.get("release"):
+            lines.append(f"   爽点释放：{payload['release']}")
+        if payload.get("loop"):
+            lines.append(f"   局部闭环：{payload['loop']}")
+        lines.append(f"   爽感机制：{b['mechanism']}")
+        lines.append(f"   可迁移模板：{b['template']}")
         if with_excerpt and b.get("excerpt"):
             lines.append(f"   原文：「{truncate(b['excerpt'], 120)}」")
-        lines.append(f"   [beat_id: {b['id']}]")
+    lines.append(f"   [beat_id: {b['id']}]")
+    return lines
+
+
+def format_cards(results: list[dict[str, Any]], *, with_excerpt: bool = True) -> str:
+    if not results:
+        return "知识库中没有命中的卡片。可以换个说法，或先用「导入拆书」添加参考作品。"
+    lines: list[str] = []
+    for i, b in enumerate(results, 1):
+        lines.extend(_format_card(b, i, with_excerpt=with_excerpt))
     return "\n".join(lines)

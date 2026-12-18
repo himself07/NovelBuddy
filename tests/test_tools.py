@@ -56,6 +56,164 @@ def _count() -> int:
         return conn.execute("SELECT COUNT(*) c FROM inspirations").fetchone()["c"]
 
 
+def test_propose_edit_queues_paragraph_hunks():
+    token = tools.set_context({
+        "draft": "第一段\n第二段\n第三段",
+        "selection": "",
+        "pending_edits": [],
+    })
+    try:
+        out = tools.propose_edit("第一段\n第二段改过\n第三段", target="auto", note="收紧第二段")
+        assert "已提交" in out
+        edits = tools.current_context()["pending_edits"]
+        assert len(edits) == 1
+        edit = edits[0]
+        assert edit["target"] == "draft"
+        assert edit["note"] == "收紧第二段"
+        assert edit["hunks"][0]["old"] == ["第二段"]
+        assert edit["hunks"][0]["new"] == ["第二段改过"]
+        assert edit["hunks"][0]["state"] if "state" in edit["hunks"][0] else True
+    finally:
+        tools.reset_context(token)
+
+
+def test_propose_edit_prefers_selection():
+    token = tools.set_context({
+        "draft": "整篇正文\n这里是要改的一段\n结尾",
+        "selection": "这里是要改的一段",
+        "selection_start": 5,
+        "selection_end": 13,
+        "pending_edits": [],
+    })
+    try:
+        tools.propose_edit("这里是被改过的一段", target="auto")
+        edit = tools.current_context()["pending_edits"][0]
+        assert edit["target"] == "selection"
+        assert edit["old_text"] == "这里是要改的一段"
+        assert edit["range_start"] == 5
+        assert edit["range_end"] == 13
+    finally:
+        tools.reset_context(token)
+
+
+def test_propose_edit_chapter_target():
+    text = "第1章 甲\n正文甲\n\n第2章 乙\n正文乙"
+    token = tools.set_context({"draft": text, "pending_edits": []})
+    try:
+        out = tools.propose_edit("第2章 乙\n正文乙改", target="chapter", chapter=1)
+        assert "第 2 章" in out
+        edit = tools.current_context()["pending_edits"][0]
+        assert edit["target"] == "chapter"
+        assert edit["chapter_index"] == 1
+        assert edit["old_text"].startswith("第2章 乙")
+        assert edit["range_start"] == text.index("第2章 乙")
+        assert edit["range_end"] == len(text)
+    finally:
+        tools.reset_context(token)
+
+
+def test_chapter_tools_queue_edits():
+    text = "第1章 甲\n正文甲\n\n第2章 乙\n正文乙"
+    token = tools.set_context({"draft": text, "pending_edits": []})
+    try:
+        listing = tools.list_chapters()
+        assert "[0] 第1章 甲" in listing
+        assert "[1] 第2章 乙" in listing
+        assert "正文乙" in tools.read_chapter(1)
+
+        tools.add_chapter("第3章 丙", "正文丙", after=-1)
+        edit = tools.current_context()["pending_edits"][-1]
+        assert edit["new_text"].rstrip().endswith("正文丙")
+        assert edit["counts"]["insert"] >= 1
+
+        tools.delete_chapter(0)
+        edit = tools.current_context()["pending_edits"][-1]
+        assert "第1章 甲" not in edit["new_text"]
+    finally:
+        tools.reset_context(token)
+
+
+def test_delete_chapter_refuses_single_chapter():
+    token = tools.set_context({"draft": "只有一段正文", "pending_edits": []})
+    try:
+        out = tools.delete_chapter(0)
+        assert "不能删除" in out
+        assert tools.current_context()["pending_edits"] == []
+    finally:
+        tools.reset_context(token)
+
+
+def test_propose_edit_rejects_empty_editor():
+    token = tools.set_context({"draft": "", "selection": "", "pending_edits": []})
+    try:
+        out = tools.propose_edit("新内容", target="draft")
+        assert "没有" in out
+        assert tools.current_context()["pending_edits"] == []
+    finally:
+        tools.reset_context(token)
+
+
+def test_propose_edit_without_change_reports_noop():
+    token = tools.set_context({
+        "draft": "不变的一段",
+        "selection": "",
+        "pending_edits": [],
+    })
+    try:
+        out = tools.propose_edit("不变的一段", target="draft")
+        assert "一致" in out
+        assert tools.current_context()["pending_edits"] == []
+    finally:
+        tools.reset_context(token)
+
+
+def test_read_draft_returns_selection_and_paging():
+    draft = "甲" * 3000 + "\n" + "乙" * 100
+    token = tools.set_context({"draft": draft, "selection": "选中的内容"})
+    try:
+        out = tools.read_draft(source="selection")
+        assert "选中的内容" in out
+
+        head = tools.read_draft(source="draft", start=0, length=20)
+        assert "甲" * 20 in head
+        assert "还有" in head  # paging hint
+
+        tail = tools.read_draft(source="draft", start=3000, length=200)
+        assert "乙" in tail
+    finally:
+        tools.reset_context(token)
+
+
+def test_search_book_and_consistency_tools():
+    token = tools.set_context({
+        "draft": "第1章 甲\n林砚拔剑。\n\n第2章 乙\n林砚收剑。",
+        "rules": "禁用词：邪魅一笑",
+    })
+    try:
+        out = tools.search_book("林砚")
+        assert "第1章 甲" in out and "第2章 乙" in out
+        assert "没有找到" in tools.search_book("不存在")
+
+        out = tools.consistency_check()
+        assert "问题" in out or "没有" in out
+    finally:
+        tools.reset_context(token)
+
+
+def test_batch_replace_tool_queues_scoped_edit():
+    text = "第1章 甲\n林砚\n\n第2章 乙\n林砚"
+    token = tools.set_context({"draft": text, "pending_edits": []})
+    try:
+        out = tools.batch_replace("林砚", "沈砚", "0")
+        assert "已提交" in out
+        edit = tools.current_context()["pending_edits"][0]
+        assert edit["new_text"].count("沈砚") == 1
+        assert edit["new_text"].count("林砚") == 1
+        assert "批量替换" in edit["note"]
+    finally:
+        tools.reset_context(token)
+
+
 def test_plot_outline_fast_mode_has_no_kb_references(kb_novel_id):
     token = tools.set_context({"mode": "fast"})
     try:
