@@ -64,6 +64,7 @@ def _base_filters(
     min_intensity: int,
     min_quality: float,
     novel_id: str | None,
+    novel_ids: list[str] | None = None,
 ) -> tuple[str, list[Any]]:
     conds: list[str] = []
     params: list[Any] = []
@@ -83,6 +84,11 @@ def _base_filters(
     if novel_id:
         conds.append("b.novel_id = ?")
         params.append(novel_id)
+    if novel_ids:
+        ids = [str(i) for i in novel_ids if i]
+        if ids:
+            conds.append(f"b.novel_id IN ({','.join('?' for _ in ids)})")
+            params.extend(ids)
     return (" AND ".join(conds) or "1=1"), params
 
 
@@ -188,12 +194,15 @@ def search(
     precision: int = 2,
     limit: int = 8,
     novel_id: str | None = None,
+    novel_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     query = (query or "").strip()
     precision = max(1, min(3, int(precision or 2)))
     limit = max(1, min(30, int(limit or 8)))
     kind = resolve_kind(kind) if kind else None
-    conds, params = _base_filters(kind, beat_type, min_intensity, min_quality, novel_id)
+    conds, params = _base_filters(
+        kind, beat_type, min_intensity, min_quality, novel_id, novel_ids
+    )
     label = PRECISION_LABEL[precision]
 
     with db.db() as conn:

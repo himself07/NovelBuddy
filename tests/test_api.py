@@ -304,3 +304,26 @@ def test_batch_import_skips_unsupported_files():
     data = res.json()
     assert data["count"] == 0
     assert data["skipped"][0]["reason"] == "仅支持 txt / md"
+
+
+def test_chat_accepts_kb_novel_scope(draft_novel_id):
+    kb = next(n for n in client.get("/api/novels", params={"kind": "kb"}).json() if n["beats"])
+    res = client.post("/api/chat", json={
+        "mode": "deep",
+        "message": "帮我找三个退婚打脸的桥段",
+        "novel_id": draft_novel_id,
+        "kb_novel_ids": [kb["id"], "nonexistent"],
+        "session_id": "pytest-scope",
+        "history": [],
+    })
+    assert res.status_code == 200
+    assert '"type": "done"' in res.text
+    events = [
+        json.loads(line[5:].strip())
+        for line in res.text.split("\n")
+        if line.startswith("data:")
+    ]
+    answer = "".join(e.get("text", "") for e in events if e.get("type") == "delta")
+    assert f"参考范围：《{kb['title']}》" in answer
+    refs = [r for e in events if e.get("type") == "refs" for r in e.get("refs", [])]
+    assert refs and all(r.get("novel_title") for r in refs)

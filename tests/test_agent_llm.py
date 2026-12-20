@@ -178,3 +178,13 @@ def test_glm_key_alias_is_detected(monkeypatch):
     assert settings.provider == "glm"
     assert settings.embed_model == "embedding-3"
     assert settings.base_url.endswith("/api/paas/v4")
+
+
+def test_context_block_mentions_selected_kb_books():
+    block = agent._context_block({
+        "mode": "deep",
+        "kb_novel_ids": ["kb_1"],
+        "kb_novel_titles": ["测试参考书"],
+    })
+    assert "测试参考书" in block
+    assert "限定" in block

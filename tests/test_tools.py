@@ -221,3 +221,30 @@ def test_plot_outline_fast_mode_has_no_kb_references(kb_novel_id):
         assert "可参考的同类爽点" not in out
     finally:
         tools.reset_context(token)
+
+
+def test_search_beats_respects_selected_kb_books(kb_novel_id):
+    token = tools.set_context({"last_refs": [], "kb_novel_ids": [kb_novel_id]})
+    try:
+        out = tools.search_beats("退婚打脸", precision=3, limit=5)
+        assert "命中" in out
+        assert "《" in out
+    finally:
+        tools.reset_context(token)
+
+    token = tools.set_context({"last_refs": [], "kb_novel_ids": ["nonexistent"]})
+    try:
+        out = tools.search_beats("退婚打脸", precision=3, limit=5)
+        assert "命中 0 条" in out
+        assert tools.current_context()["last_refs"] == []
+    finally:
+        tools.reset_context(token)
+
+
+def test_plot_outline_respects_selected_kb_books(kb_novel_id):
+    token = tools.set_context({"mode": "deep", "kb_novel_ids": ["nonexistent"]})
+    try:
+        out = tools.plot_outline("废柴少年被退婚后觉醒剑骨", genre="玄幻", chapters=4)
+        assert "可参考的同类爽点" not in out
+    finally:
+        tools.reset_context(token)

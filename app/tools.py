@@ -62,6 +62,7 @@ def search_beats(
     - character（人设卡）：不绑定剧情的抽象性格说明书，设计人物时用。
 
     当用户想要灵感、要找"类似桥段"、要对比同类作品、要设计人物或剧情线时，先调用本工具，再基于结果给建议。
+    如果界面限定了参考书目范围，本工具会自动只在所选知识库作品内检索。
 
     Args:
         query: 自然语言描述，例如"退婚当众打脸""主角越阶反杀""幕后操盘型大佬""女老板被同行围剿后破局"。
@@ -70,14 +71,16 @@ def search_beats(
         limit: 返回条数，1-12。
         kind: 卡片粒度，trope/桥段卡、story/故事卡、character/人设卡，留空则全部。
     """
+    ctx = current_context()
+    scope = ctx.get("kb_novel_ids") or None
     result = retrieve.search(
         query,
         kind=kind or None,
         beat_type=beat_type or None,
         precision=precision,
         limit=max(1, min(12, limit)),
+        novel_ids=scope,
     )
-    ctx = current_context()
     ctx["last_refs"] = [
         {
             "id": b["id"],
@@ -89,7 +92,11 @@ def search_beats(
         }
         for b in result["results"]
     ]
-    header = f"命中 {len(result['results'])} 条（{result['label']}）"
+    scope_note = ""
+    if scope:
+        titles = ctx.get("kb_novel_titles") or []
+        scope_note = "，限定作品：" + "、".join(f"《{t}》" for t in titles) if titles else "，已限定参考书目"
+    header = f"命中 {len(result['results'])} 条（{result['label']}{scope_note}）"
     return header + "\n" + retrieve.format_cards(result["results"])
 
 
@@ -1393,8 +1400,11 @@ def plot_outline(seed: str, genre: str = "", chapters: int = 8) -> str:
     """
     chapters = max(4, min(20, int(chapters or 8)))
     # Fast mode must not touch the knowledge base; deep mode enriches the sheet.
-    include_refs = current_context().get("mode") != "fast"
-    ref = retrieve.search(seed, precision=3, limit=6) if include_refs else {"results": []}
+    ctx = current_context()
+    include_refs = ctx.get("mode") != "fast"
+    ref = retrieve.search(
+        seed, precision=3, limit=6, novel_ids=ctx.get("kb_novel_ids") or None
+    ) if include_refs else {"results": []}
     ref_types = [r["type"] for r in ref["results"]]
     if not ref_types:
         ref_types = ["face_slap", "cheat", "level_up", "comeback"]

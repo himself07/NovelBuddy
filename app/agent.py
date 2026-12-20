@@ -123,6 +123,7 @@ DEEP_SYSTEM = """你是 NovelBuddy 的深度创作伙伴，服务对象是职业
 
 工作方式：
 1. 用户要找灵感、要类似桥段、要对比同类作品、要设计人物或剧情线时，必须先调用 search_beats 检索（用 kind 指定粒度），再基于命中结果给建议。不要凭空编造“某本书里……”。
+   如果当前上下文限定参考书目，search_beats 只会在限定作品内检索；不要引用范围外的作品，除非作者明确要求取消范围。
 2. 需要细节时用 read_beat 读取完整卡片。需要了解桥段分类时用 list_beat_types。需要概览时用 kb_overview。
 3. 检索结果要“翻译”成写作方案：桥段卡保留结构（压制→反转→反应），替换人物、世界观和具体冲突；故事卡保留节拍与明暗线，替换事件载体；人设卡保留性格与行为逻辑，替换身份和外表。不要照抄原句。
 4. 引用格式：【《作品》第X章·类型】或【故事卡·标题】【人设卡·名称】。只引用真实命中的卡片。
@@ -260,6 +261,17 @@ def _context_block(context: dict[str, Any]) -> str:
     mode = context.get("mode")
     if mode == "deep":
         parts.append("用户当前处于深度模式，可以使用知识库检索。")
+        scope_ids = context.get("kb_novel_ids") or []
+        scope_titles = context.get("kb_novel_titles") or []
+        if scope_ids:
+            names = "、".join(f"《{t}》" for t in scope_titles) if scope_titles else "、".join(scope_ids)
+            parts.append(
+                f"用户限定了本次参考的知识库作品范围：{names}。"
+                "search_beats 与 plot_outline 已自动只在这些作品中检索；"
+                "不要引用范围外的作品，除非用户明确取消范围。"
+            )
+        else:
+            parts.append("用户未限定参考书目，可检索全部知识库作品。")
     else:
         parts.append("用户当前处于快速模式，聚焦写作本身，不引用知识库。")
     return "\n".join(parts)
@@ -465,14 +477,22 @@ def _guess_card_kind(message: str) -> str:
 def _local_beat_answer(message: str, context: dict[str, Any]) -> tuple[str, list[dict]]:
     query = _extract_query(message)
     kind = _guess_card_kind(message)
-    result = retrieve.search(query, kind=kind, precision=3, limit=5)
+    scope = context.get("kb_novel_ids") or None
+    result = retrieve.search(query, kind=kind, precision=3, limit=5, novel_ids=scope)
     if not result["results"]:
-        result = retrieve.search(message, kind=kind, precision=2, limit=5)
+        result = retrieve.search(message, kind=kind, precision=2, limit=5, novel_ids=scope)
     if not result["results"]:
-        result = retrieve.search("", kind=kind, precision=1, limit=5, min_intensity=3)
+        result = retrieve.search("", kind=kind, precision=1, limit=5, min_intensity=3, novel_ids=scope)
     if not result["results"]:
-        result = retrieve.search(query, kind=None, precision=3, limit=5)
+        result = retrieve.search(query, kind=None, precision=3, limit=5, novel_ids=scope)
     if not result["results"]:
+        if scope:
+            names = "、".join(f"《{t}》" for t in (context.get("kb_novel_titles") or []))
+            label = names or "所选参考书目"
+            return (
+                f"在限定的参考范围（{label}）里没有检索到相关卡片。\n\n"
+                "可以换个关键词，或在输入框上方「参考书目」里扩大/取消参考范围。"
+            ), []
         return (
             "知识库里还没有可用的卡片。\n\n"
             "先在左侧「知识库」导入一本参考作品的 txt 全文，点「开始拆书」，"
@@ -480,7 +500,12 @@ def _local_beat_answer(message: str, context: dict[str, Any]) -> tuple[str, list
         ), []
 
     kind_label = {"trope": "桥段卡", "story": "故事卡", "character": "人设卡"}[kind]
-    lines = [f"从知识库命中 {len(result['results'])} 张{kind_label}，按可迁移性排序：\n"]
+    scope_titles = context.get("kb_novel_titles") or []
+    scope_note = ""
+    if scope:
+        names = "、".join(f"《{t}》" for t in scope_titles) if scope_titles else "所选作品"
+        scope_note = f"（参考范围：{names}）"
+    lines = [f"从知识库命中 {len(result['results'])} 张{kind_label}{scope_note}，按可迁移性排序：\n"]
     for i, b in enumerate(result["results"], 1):
         payload = b.get("payload") or {}
         lines.append(

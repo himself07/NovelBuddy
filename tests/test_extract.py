@@ -193,12 +193,15 @@ def test_llm_story_card_rejects_missing_outcome(monkeypatch):
     assert card is None
 
 
-def test_llm_trope_rejects_camera_script_summary(monkeypatch):
+def test_llm_trope_prompt_handles_camera_script_without_keyword_blacklist(monkeypatch):
     import json
 
     from app import extract, llm
 
+    captured = {}
+
     async def fake_chat(messages, **kwargs):
+        captured["messages"] = messages
         return json.dumps([{
             "scene_index": 0,
             "type": "face_slap",
@@ -221,7 +224,10 @@ def test_llm_trope_rejects_camera_script_summary(monkeypatch):
         [{"index": 0, "text": "男主抬手，剑匣一震。全场死寂。", "position": 0.5}],
         {"男主": "男主"},
     ))
-    assert out == []
+    # The model prompt owns this judgment; there is no hard-coded keyword gate.
+    assert "镜头" in captured["messages"][-1]["content"]
+    assert len(out) == 1
+    assert out[0]["summary"].startswith("镜头切到")
 
 
 def test_level_up_rejects_sabotage_backstory():

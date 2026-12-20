@@ -32,11 +32,13 @@
     streaming: false,
     saveTimer: null,
     saving: false,
+    savingPromise: null,
     jobTimer: null,
     selection: '',
     session: store.get('nb.session', ''),
     chapterCache: [],
     contextChapters: [],
+    kbNovelIds: store.get('nb.kbNovelIds', []),
     reviewEditId: null,
     mentions: [],
     mentionBeats: [],
@@ -54,7 +56,7 @@
   // ---------------------------------------------------------------- api
 
   async function api(path, opts = {}) {
-    const res = await fetch(path, opts);
+    const res = await fetch(path, { cache: 'no-store', ...opts });
     if (!res.ok) {
       let detail = '';
       try { detail = (await res.json()).detail; } catch { /* ignore */ }
@@ -207,7 +209,14 @@
     ]);
     state.drafts = novels.filter((n) => n.kind === 'draft');
     state.kbs = novels.filter((n) => n.kind === 'kb');
+    const kbIds = new Set(state.kbs.map((n) => n.id));
+    const filteredScope = (state.kbNovelIds || []).filter((id) => kbIds.has(id));
+    if (filteredScope.length !== (state.kbNovelIds || []).length) {
+      state.kbNovelIds = filteredScope;
+      store.set('nb.kbNovelIds', state.kbNovelIds);
+    }
     renderNovelLists();
+    renderKbScopeChips();
     if (stats) {
       $('#rail-stats').textContent =
         `${stats.novels} 部参考作品 · ${stats.cards} 张卡片（桥段 ${stats.beats} / 故事 ${stats.stories} / 人设 ${stats.characters}）`;
@@ -301,13 +310,18 @@
       const job = state.current.latest_job;
       const activeJob = job && (job.status === 'queued' || job.status === 'running');
       const resumable = job && job.resumable && !activeJob && job.status !== 'done';
+      const canStories = (state.current.beats || 0) > 0;
+      const logBtn = `<button class="line-btn" id="btn-extract-logs">拆书日志</button>`;
+      const storyBtn = canStories && !activeJob
+        ? `<button class="line-btn" id="btn-rebuild-stories" title="复用已有章节和桥段卡，只重新生成故事卡">生成故事卡</button>`
+        : '';
       if (activeJob) {
-        box.innerHTML = `<button class="line-btn" id="btn-cancel-job">取消拆解</button>`;
+        box.innerHTML = `<button class="line-btn" id="btn-cancel-job">取消拆解</button>${logBtn}`;
       } else if (resumable) {
         box.innerHTML = `<button class="line-btn" id="btn-resume-job">继续拆解</button>
-          <button class="line-btn" id="btn-reextract-force">从头重拆</button>`;
+          <button class="line-btn" id="btn-reextract-force">从头重拆</button>${storyBtn}${logBtn}`;
       } else {
-        box.innerHTML = `<button class="line-btn" id="btn-reextract">重新拆书</button>`;
+        box.innerHTML = `<button class="line-btn" id="btn-reextract">重新拆书</button>${storyBtn}${logBtn}`;
       }
       return;
     }
@@ -406,7 +420,7 @@
   async function openFile(path, opts = {}) {
     if (!path || !state.current || state.current.kind !== 'draft') return;
     if (state.currentFile && state.currentFile.path === path && !opts.force) return;
-    if (!opts.force) await flushSave();
+    if (!(await flushSave())) return;
     try {
       const res = await api(
         `/api/novels/${state.current.id}/file?path=${encodeURIComponent(path)}`,
@@ -414,6 +428,7 @@
       state.currentFile = {
         path: res.path,
         content: res.content,
+        saved: res.content,
         title: res.path.split('/').pop().replace(/\.(md|json)$/, ''),
         folder: res.path.split('/')[0],
       };
@@ -506,7 +521,9 @@
 
   $('#file-list').addEventListener('click', (e) => {
     const item = e.target.closest('[data-file]');
-    if (item) openFile(item.dataset.file);
+    if (!item) return;
+    const same = state.currentFile && state.currentFile.path === item.dataset.file;
+    openFile(item.dataset.file, same ? { force: true } : undefined);
   });
 
   $('#new-chapter').addEventListener('click', openNewChapter);
@@ -582,47 +599,75 @@
   function scheduleSave() {
     $('#save-state').textContent = '保存中…';
     clearTimeout(state.saveTimer);
-    state.saveTimer = setTimeout(() => saveNow(), 700);
+    state.saveTimer = setTimeout(() => { saveNow(); }, 700);
   }
 
   async function saveNow() {
-    if (!state.current || state.current.kind !== 'draft'
-        || !state.currentFile || state.saving) return;
-    state.saving = true;
-    try {
-      const updated = await api(`/api/novels/${state.current.id}/file`, jsonReq('PUT', {
-        path: state.currentFile.path,
-        content: editor.value,
-      }));
-      state.currentFile.content = editor.value;
-      state.current.word_count = updated.total_word_count;
-      const entry = (state.files?.[state.currentFile.folder] || [])
-        .find((f) => f.path === state.currentFile.path);
-      if (entry) entry.word_count = updated.word_count;
-      $('#save-state').textContent = '已保存';
-      updateDocMeta();
-      const words = document.querySelector('.file-item.active .fi-words');
-      if (words) words.textContent = updated.word_count;
-      const item = state.drafts.find((n) => n.id === state.current.id);
-      if (item) {
-        item.word_count = updated.total_word_count;
-        const meta = document.querySelector(`.novel-item[data-id="${state.current.id}"] .ni-meta`);
-        if (meta) meta.textContent = `${updated.total_word_count} 字`;
-      }
-    } catch (err) {
-      $('#save-state').textContent = '保存失败';
-      toast(err.message, 'error');
-    } finally {
-      state.saving = false;
+    if (!state.current || state.current.kind !== 'draft' || !state.currentFile) return true;
+    if (state.savingPromise) await state.savingPromise;
+    const file = state.currentFile;
+    if (!file || !state.current || state.current.kind !== 'draft') return true;
+    if (file.content === file.saved) {
+      if (state.currentFile === file) $('#save-state').textContent = '已保存';
+      return true;
     }
+    const novelId = state.current.id;
+    const path = file.path;
+    const content = state.currentFile === file ? editor.value : file.content;
+    file.content = content;
+    state.saving = true;
+    $('#save-state').textContent = '保存中…';
+    let ok = false;
+    const promise = (async () => {
+      try {
+        const updated = await api(`/api/novels/${novelId}/file`, jsonReq('PUT', {
+          path, content,
+        }));
+        file.saved = content;
+        ok = true;
+        if (state.current && state.current.id === novelId) {
+          state.current.word_count = updated.total_word_count;
+          const entry = (state.files?.[file.folder] || [])
+            .find((f) => f.path === path);
+          if (entry) entry.word_count = updated.word_count;
+          if (state.currentFile === file) {
+            $('#save-state').textContent = '已保存';
+            updateDocMeta();
+          }
+          const words = document.querySelector('.file-item.active .fi-words');
+          if (words && state.currentFile === file) words.textContent = updated.word_count;
+          const item = state.drafts.find((n) => n.id === novelId);
+          if (item) {
+            item.word_count = updated.total_word_count;
+            const meta = document.querySelector(`.novel-item[data-id="${novelId}"] .ni-meta`);
+            if (meta) meta.textContent = `${updated.total_word_count} 字`;
+          }
+        }
+      } catch (err) {
+        $('#save-state').textContent = '保存失败';
+        toast(err.message, 'error');
+      } finally {
+        state.saving = false;
+      }
+    })();
+    state.savingPromise = promise;
+    try {
+      await promise;
+    } finally {
+      if (state.savingPromise === promise) state.savingPromise = null;
+    }
+    return ok;
   }
 
   async function flushSave() {
     clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+    if (state.savingPromise) await state.savingPromise;
     if (state.current && state.current.kind === 'draft' && state.currentFile
-        && state.currentFile.content !== editor.value) {
-      await saveNow();
+        && state.currentFile.content !== state.currentFile.saved) {
+      return await saveNow();
     }
+    return true;
   }
 
   $('#doc-title').addEventListener('change', async () => {
@@ -688,6 +733,12 @@
     }
     if (e.target.id === 'btn-cancel-job') {
       await cancelExtraction();
+    }
+    if (e.target.id === 'btn-extract-logs') {
+      await openExtractLogs();
+    }
+    if (e.target.id === 'btn-rebuild-stories') {
+      await rebuildStories();
     }
   });
 
@@ -843,7 +894,7 @@
         };
         if (opts.mode === 'kb') updateKbSummary(j);
       });
-      if (state.current && state.current.id === novelId) toast('拆解完成');
+      if (state.current && state.current.id === novelId) toast(opts.doneMessage || '拆解完成');
       await refreshNovels();
       if (state.current && state.current.id === novelId) await selectNovel(novelId);
       return job;
@@ -946,6 +997,68 @@
       const summary = $('#kb-summary');
       if (summary) summary.textContent = '正在取消…';
     } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function openExtractLogs() {
+    if (!state.current) return;
+    let logs = [];
+    try {
+      const res = await api(`/api/novels/${state.current.id}/extract-logs?limit=300`);
+      logs = res.logs || [];
+    } catch (err) {
+      toast(err.message, 'error');
+      return;
+    }
+    const rows = logs.length ? logs.map((l) => {
+      const detail = l.detail && Object.keys(l.detail).length
+        ? JSON.stringify(l.detail, null, 0) : '';
+      return `<div class="log-row log-${escapeHtml(l.status || 'info')}">
+        <div class="log-head">
+          <span class="log-time">${escapeHtml(String(l.created_at || '').replace('T', ' ').slice(0, 19))}</span>
+          <span class="log-stage">${escapeHtml(l.stage || '')}</span>
+          <span class="log-status">${escapeHtml(l.status || '')}</span>
+        </div>
+        <div class="log-msg">${escapeHtml(l.message || '')}</div>
+        ${detail ? `<div class="log-detail">${escapeHtml(detail)}</div>` : ''}
+      </div>`;
+    }).join('') : '<div class="empty-note">还没有拆书日志。重新拆书或生成故事卡后会记录在这里。</div>';
+    openModal(`
+      <div class="modal-head">
+        <div style="flex:1"><h3>拆书日志</h3><p>记录拆书各阶段、故事卡生成/审稿/丢弃原因，便于排查问题。</p></div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <div class="extract-log-list">${rows}</div>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" data-close>关闭</button>
+      </div>
+    `);
+  }
+
+  async function rebuildStories() {
+    if (!state.current || state.current.kind !== 'kb') return;
+    const novelId = state.current.id;
+    const summary = $('#kb-summary');
+    if (summary) summary.textContent = '已提交生成故事卡任务…';
+    try {
+      const { job_id } = await api(`/api/kb/${novelId}/stories?use_llm=true`, { method: 'POST' });
+      if (state.current && state.current.id === novelId) {
+        state.current.latest_job = {
+          id: job_id,
+          status: 'queued',
+          progress: 0,
+          message: '生成故事卡…',
+          updated_at: new Date().toISOString(),
+        };
+        renderActions();
+      }
+      await refreshNovels();
+      await watchJob(job_id, novelId, { mode: 'kb', doneMessage: '故事卡生成完成' });
+    } catch (err) {
+      if (summary) summary.textContent = '生成故事卡失败';
+      toast(err.message, 'error');
+    }
   }
 
   // ---------------------------------------------------------------- beat modal
@@ -1178,8 +1291,9 @@
     const empty = !state.messages[state.mode].length;
     $('#chat-empty').style.display = empty ? '' : 'none';
     const isDeep = state.mode === 'deep';
+    const scopeCount = state.kbNovelIds.length;
     $('#chat-empty-desc').textContent = isDeep
-      ? '深度模式已连接网文知识库。要参考桥段、找同类结构，直接问；选中正文说「润色这段」，改动会以逐段差异提交到编辑器。'
+      ? `深度模式已连接网文知识库${scopeCount ? `（限定 ${scopeCount} 部参考作品）` : ''}。要参考桥段、找同类结构，直接问；选中正文说「润色这段」，改动会以逐段差异提交到编辑器。`
       : '快速模式聚焦写作本身，不调用知识库。选中正文说「润色这段」，改动会以逐段差异提交到编辑器。';
   }
 
@@ -1373,7 +1487,9 @@
         }));
         edit.current_text = next;
         state.current.word_count = res.total_word_count;
-        if (state.currentFile) await refreshFileTree();
+        await refreshFileTree();
+        await refreshChapters();
+        await openFile(path, { force: true });
         toast(`已写入 ${path}`);
         return true;
       } catch (err) { toast(err.message, 'error'); return false; }
@@ -1408,6 +1524,10 @@
     edit.current_end = start + text.length;
     editor.dispatchEvent(new Event('input'));
     autoGrow(editor, { shrink: false });
+    if (!(await saveNow())) return false;
+    await refreshFileTree();
+    await refreshChapters();
+    updateDocMeta();
     return true;
   }
 
@@ -1419,6 +1539,8 @@
       }));
       state.current.word_count = res.total_word_count;
       await refreshFileTree();
+      await refreshChapters();
+      if (edit.path) await openFile(edit.path, { force: true });
       toast(`已新建 ${edit.path}`);
       return true;
     } catch (err) { toast(err.message, 'error'); return false; }
@@ -1441,6 +1563,7 @@
         const next = (state.files['章节'] || [])[0] || (state.files['构思'] || [])[0];
         if (next) await openFile(next.path, { force: true });
       }
+      await refreshChapters();
       toast(`已删除 ${edit.path}`);
       return true;
     } catch (err) { toast(err.message, 'error'); return false; }
@@ -1462,6 +1585,7 @@
       }
     }
     await refreshFileTree();
+    await refreshChapters();
     if (state.currentFile) {
       const exists = (state.files[state.currentFile.folder] || [])
         .some((f) => f.path === state.currentFile.path);
@@ -1507,6 +1631,14 @@
     card.replaceWith(tmp.firstElementChild);
   }
 
+  function rendAllEditCards() {
+    for (const mode of ['fast', 'deep']) {
+      for (const msg of state.messages[mode] || []) {
+        for (const edit of (msg.edits || [])) rerenderEditCard(edit);
+      }
+    }
+  }
+
   async function ensureEditCheckpoint(edit) {
     if (edit.checkpointed) return;
     edit.checkpointed = true;
@@ -1536,7 +1668,10 @@
       return false;
     }
     rerenderEditCard(edit);
+    rendAllEditCards();
     if (state.reviewEditId === edit.id) renderReview();
+    await refreshFileTree();
+    await refreshChapters();
     saveMessages();
     if (op === 'edit' && String(edit.path || '').startsWith('章节/')
         && edit.hunks.length && edit.hunks.every((h) => h.state)
@@ -1863,6 +1998,92 @@
     sendChat();
   });
 
+  // ---------------------------------------------------------------- kb scope
+
+  function kbScopeTitles() {
+    const byId = new Map(state.kbs.map((n) => [n.id, n]));
+    return state.kbNovelIds.map((id) => byId.get(id)).filter(Boolean);
+  }
+
+  function renderKbScopeChips() {
+    const box = $('#kb-scope-chips');
+    if (!box) return;
+    const picked = kbScopeTitles();
+    box.innerHTML = picked.map((n) =>
+      `<span class="ctx-chip kb-scope-chip">参考·${escapeHtml(truncate(n.title, 12))}` +
+      `<button data-kb-scope-remove="${n.id}" title="移出参考范围">×</button></span>`).join('');
+    const btn = $('#kb-scope-toggle');
+    if (btn) {
+      btn.classList.toggle('has', picked.length > 0);
+      btn.textContent = picked.length ? `参考书目 (${picked.length})` : '＋ 参考书目';
+    }
+    const desc = $('#mode-desc');
+    if (desc && state.mode === 'deep') {
+      desc.textContent = picked.length
+        ? `深度对话：仅从所选 ${picked.length} 部参考作品中检索。`
+        : '深度对话：可检索爽点知识库，引用真实作品结构。';
+    }
+  }
+
+  function renderKbScopeList() {
+    const list = $('#kb-scope-list');
+    if (!list) return;
+    if (!state.kbs.length) {
+      list.innerHTML = '<div class="ctx-empty">知识库还是空的。先在左侧「知识库」导入参考作品并拆书。</div>';
+      return;
+    }
+    const picked = new Set(state.kbNovelIds);
+    list.innerHTML = state.kbs.map((n) => {
+      const on = picked.has(n.id);
+      const meta = `${n.beats || 0} 张桥段卡`;
+      return `<label class="ctx-item ${on ? 'on' : ''}">
+        <input type="checkbox" data-kb-novel="${n.id}" ${on ? 'checked' : ''} />
+        <span class="ci-title">${escapeHtml(n.title)}</span>
+        <span class="ci-meta">${meta}</span>
+      </label>`;
+    }).join('');
+  }
+
+  function syncKbScope() {
+    store.set('nb.kbNovelIds', state.kbNovelIds);
+    renderKbScopeList();
+    renderKbScopeChips();
+  }
+
+  function toggleKbScopePanel(open) {
+    const panel = $('#kb-scope-panel');
+    if (!panel) return;
+    if (open === undefined) panel.hidden = !panel.hidden;
+    else panel.hidden = !open;
+    if (!panel.hidden) renderKbScopeList();
+  }
+
+  document.addEventListener('click', (e) => {
+    const toggle = e.target.closest('#kb-scope-toggle');
+    if (toggle) {
+      e.stopPropagation();
+      toggleKbScopePanel();
+      return;
+    }
+    const btn = e.target.closest('[data-kb-scope-remove]');
+    if (btn) {
+      state.kbNovelIds = state.kbNovelIds.filter((id) => id !== btn.dataset.kbScopeRemove);
+      syncKbScope();
+    }
+  });
+
+  document.addEventListener('change', (e) => {
+    const input = e.target.closest('[data-kb-novel]');
+    if (!input) return;
+    const id = input.dataset.kbNovel;
+    if (input.checked) {
+      if (!state.kbNovelIds.includes(id)) state.kbNovelIds.push(id);
+    } else {
+      state.kbNovelIds = state.kbNovelIds.filter((x) => x !== id);
+    }
+    syncKbScope();
+  });
+
   // ---------------------------------------------------------------- chapter context
 
   async function refreshChapters() {
@@ -1925,6 +2146,19 @@
 
   $('#ctx-done').addEventListener('click', () => { $('#ctx-panel').hidden = true; });
 
+  const kbScopeDone = $('#kb-scope-done');
+  if (kbScopeDone) kbScopeDone.addEventListener('click', () => { $('#kb-scope-panel').hidden = true; });
+  const kbScopeClear = $('#kb-scope-clear');
+  if (kbScopeClear) kbScopeClear.addEventListener('click', () => {
+    state.kbNovelIds = [];
+    syncKbScope();
+  });
+  const kbScopeAll = $('#kb-scope-all');
+  if (kbScopeAll) kbScopeAll.addEventListener('click', () => {
+    state.kbNovelIds = state.kbs.map((n) => n.id);
+    syncKbScope();
+  });
+
   $('#ctx-clear').addEventListener('click', () => {
     state.contextChapters = [];
     renderCtxList();
@@ -1970,6 +2204,11 @@
       if (!e.target.closest('#ctx-panel') && !e.target.closest('#ctx-toggle')) {
         panel.hidden = true;
       }
+    }
+    const kbPanel = $('#kb-scope-panel');
+    if (kbPanel && !kbPanel.hidden
+        && !e.target.closest('#kb-scope-panel') && !e.target.closest('#kb-scope-toggle')) {
+      kbPanel.hidden = true;
     }
     const mention = $('#mention-panel');
     if (mention && !mention.hidden
@@ -2115,9 +2354,10 @@
     state.mode = mode;
     store.set('nb.mode', mode);
     $$('#mode-switch button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
-    $('#mode-desc').textContent = mode === 'deep'
-      ? '深度对话：可检索爽点知识库，引用真实作品结构。'
-      : '快速对话：聚焦写作本身，不调用知识库。';
+    renderKbScopeChips();
+    if (mode !== 'deep') {
+      $('#mode-desc').textContent = '快速对话：聚焦写作本身，不调用知识库。';
+    }
     loadMessages();
   }
 
@@ -2216,6 +2456,7 @@
         selection_start: selStart,
         selection_end: selEnd,
         context_chapters: state.contextChapters.slice(),
+        kb_novel_ids: state.mode === 'deep' ? state.kbNovelIds.slice() : [],
         mentions,
         session_id: state.session,
       }));
@@ -3009,9 +3250,10 @@
     applyFont();
 
     $$('#mode-switch button').forEach((b) => b.classList.toggle('active', b.dataset.mode === state.mode));
-    $('#mode-desc').textContent = state.mode === 'deep'
-      ? '深度对话：可检索爽点知识库，引用真实作品结构。'
-      : '快速对话：聚焦写作本身，不调用知识库。';
+    renderKbScopeChips();
+    if (state.mode !== 'deep') {
+      $('#mode-desc').textContent = '快速对话：聚焦写作本身，不调用知识库。';
+    }
 
     try {
       state.health = await api('/api/health');

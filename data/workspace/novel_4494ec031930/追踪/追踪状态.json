@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "book_title": "未命名作品",
-  "last_chapter": 0,
-  "updated_at": "2026-12-18T01:33:07+00:00",
+  "last_chapter": 2,
+  "updated_at": "2026-12-20T03:29:06+00:00",
   "context": {
     "position": {
       "volume": "第一卷",
@@ -13,11 +13,82 @@
     "long_term_constraints": [],
     "active_character_names": [],
     "continuity_risks": [],
-    "recent_chapters": [],
+    "recent_chapters": [
+      {
+        "chapter": 1,
+        "summary": "第1章：大一九月，林悦在校园角落洗补丁帆布鞋，接到林母电话，因真千金林思嘉获奖家宴与顾家商讨婚约而被排挤在门外。顾川前来探望，送栗子与钱票，以婚约责任温柔相待，但身上带着林思嘉的铃兰香水味，匆忙离去。林悦深陷自卑与窒息压抑中捡拾散落饭卡。此时，未来的中年女儿与外孙快穿赶来，冲破人群跪倒在十八岁林悦面前当场痛哭认亲喊“妈”和“外婆”，留下强烈悬念。"
+      },
+      {
+        "chapter": 2,
+        "summary": "岁岁用现代话剧排练解围散去围观学生后，中年女儿强忍泪水退回安全距离，理智道出林悦三大深层隐私（锁骨淡痣、后腰烫疤、右鞋底红棉线），并提出次日去省二院做DNA亲子鉴定以证清白。岁岁面对九十年代时空脱节（手机无网、货币失效、缺介绍信）倍感迷茫，机智坦白流落街头、饥寒交迫的困境，恳求林悦收留。林悦同情心软，答应带两人回校外破平房暂住一晚。章末，带伤的十八岁韩枫骑二八大杠在校门口墙角默默注视三人背影。"
+      }
+    ],
     "next_chapter_commitments": []
   },
-  "character_snapshots": {},
+  "character_snapshots": {
+    "林悦（少女）": {
+      "identity": "",
+      "location": "",
+      "goal": "",
+      "state": "",
+      "abilities_resources": [],
+      "relationships": [],
+      "knowledge": [],
+      "open_threads": []
+    },
+    "林悦（中年）": {
+      "identity": "",
+      "location": "",
+      "goal": "",
+      "state": "",
+      "abilities_resources": [],
+      "relationships": [],
+      "knowledge": [],
+      "open_threads": []
+    },
+    "岁岁": {
+      "identity": "",
+      "location": "",
+      "goal": "",
+      "state": "",
+      "abilities_resources": [],
+      "relationships": [],
+      "knowledge": [],
+      "open_threads": []
+    },
+    "韩枫": {
+      "identity": "",
+      "location": "",
+      "goal": "",
+      "state": "",
+      "abilities_resources": [],
+      "relationships": [],
+      "knowledge": [],
+      "open_threads": []
+    }
+  },
   "foreshadow": [],
   "timeline_events": [],
-  "chapter_records": {}
+  "chapter_records": {
+    "1": {
+      "title": "第1章 穿过岁月的大雾",
+      "summary": "第1章：大一九月，林悦在校园角落洗补丁帆布鞋，接到林母电话，因真千金林思嘉获奖家宴与顾家商讨婚约而被排挤在门外。顾川前来探望，送栗子与钱票，以婚约责任温柔相待，但身上带着林思嘉的铃兰香水味，匆忙离去。林悦深陷自卑与窒息压抑中捡拾散落饭卡。此时，未来的中年女儿与外孙快穿赶来，冲破人群跪倒在十八岁林悦面前当场痛哭认亲喊“妈”和“外婆”，留下强烈悬念。",
+      "result": "",
+      "body_sha256": "e72eb6ce535e5809b31df3970f46dacd2bf13c49639aa4d4b6a13a920bf36435",
+      "updated_at": "2026-12-20T02:55:07+00:00",
+      "character_changes": [],
+      "constraints": [],
+      "next_chapter_commitments": []
+    },
+    "2": {
+      "title": "第2章 偷伞的恶人",
+      "summary": "岁岁用现代话剧排练解围散去围观学生后，中年女儿强忍泪水退回安全距离，理智道出林悦三大深层隐私（锁骨淡痣、后腰烫疤、右鞋底红棉线），并提出次日去省二院做DNA亲子鉴定以证清白。岁岁面对九十年代时空脱节（手机无网、货币失效、缺介绍信）倍感迷茫，机智坦白流落街头、饥寒交迫的困境，恳求林悦收留。林悦同情心软，答应带两人回校外破平房暂住一晚。章末，带伤的十八岁韩枫骑二八大杠在校门口墙角默默注视三人背影。",
+      "result": "",
+      "body_sha256": "492daa41a5fbe527400abad0fd4fba20140a5edb144cc6964420245704126d73",
+      "updated_at": "2026-12-20T03:29:06+00:00",
+      "character_changes": [],
+      "constraints": [],
+      "next_chapter_commitments": []
+    }
+  }
 }

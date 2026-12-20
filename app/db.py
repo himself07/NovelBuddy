@@ -143,6 +143,18 @@ CREATE TABLE IF NOT EXISTS extract_checkpoints (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS extract_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    novel_id TEXT NOT NULL,
+    job_id TEXT DEFAULT '',
+    stage TEXT DEFAULT '',
+    status TEXT DEFAULT '',
+    message TEXT DEFAULT '',
+    detail TEXT DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_extract_logs_novel ON extract_logs(novel_id, id);
 """
 
 

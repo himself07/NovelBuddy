@@ -226,8 +226,22 @@
           </div>
           <div class="context-bar">
             <button class="ctx-toggle" id="ctx-toggle">＋ 上下文</button>
+            <button class="ctx-toggle" id="kb-scope-toggle" title="限定从哪些知识库作品检索参考">＋ 参考书目</button>
             <div class="ctx-chips" id="ctx-chips"></div>
+            <div class="ctx-chips" id="kb-scope-chips"></div>
             <div class="ctx-chips" id="mention-chips"></div>
+          </div>
+          <div class="ctx-panel" id="kb-scope-panel" hidden>
+            <div class="ctx-panel-head">
+              <span>参考知识库范围（不选 = 全部作品）</span>
+              <button class="mini-btn" id="kb-scope-all" title="选择全部作品">全选</button>
+            </div>
+            <div class="ctx-list" id="kb-scope-list"></div>
+            <div class="ctx-panel-foot">
+              <span class="ctx-limit">仅深度模式生效</span>
+              <button class="ghost-btn" id="kb-scope-clear">清空</button>
+              <button class="primary-btn" id="kb-scope-done">完成</button>
+            </div>
           </div>
           <div class="mention-panel" id="mention-panel" hidden>
             <div class="mention-group" id="mention-chapters"></div>

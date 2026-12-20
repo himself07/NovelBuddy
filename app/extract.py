@@ -67,6 +67,55 @@ MAX_CHARACTER_CARDS = 4
 Progress = Callable[[float, str], None] | None
 
 
+def log_extract(
+    novel_id: str,
+    stage: str,
+    status: str,
+    message: str,
+    detail: dict[str, Any] | None = None,
+    job_id: str = "",
+) -> None:
+    """Persist a human-readable extraction log line; logging must never break a job."""
+    if not novel_id:
+        return
+    try:
+        with db.db() as conn:
+            conn.execute(
+                "INSERT INTO extract_logs(novel_id, job_id, stage, status, message, detail, created_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (
+                    novel_id,
+                    job_id or "",
+                    stage or "",
+                    status or "",
+                    truncate(message or "", 500),
+                    json.dumps(detail or {}, ensure_ascii=False, default=str),
+                    db.now(),
+                ),
+            )
+    except Exception:  # noqa: BLE001 - diagnostics must not fail extraction
+        pass
+
+
+def list_extract_logs(novel_id: str, limit: int = 200) -> list[dict[str, Any]]:
+    limit = max(1, min(1000, int(limit or 200)))
+    with db.db() as conn:
+        rows = conn.execute(
+            "SELECT id, novel_id, job_id, stage, status, message, detail, created_at"
+            " FROM extract_logs WHERE novel_id=? ORDER BY id DESC LIMIT ?",
+            (novel_id, limit),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["detail"] = json.loads(d.get("detail") or "{}")
+        except (TypeError, ValueError):
+            d["detail"] = {}
+        out.append(d)
+    return out
+
+
 class ExtractionCancelled(Exception):
     """The user asked to stop; completed chapters stay in the checkpoint."""
 
@@ -647,9 +696,7 @@ async def llm_extract_chapter(
         summary = truncate(str(item.get("summary") or ""), 160)
         if len(summary) < 20:
             continue
-        if any(term in summary for term in ("镜头切", "镜头拉", "特写", "画面切", "△")):
-            # A shot-by-shot transcript is not a reusable knowledge card.
-            continue
+        # 剧本/分镜风格由提示词约束与大模型自行判断，不再用关键词黑名单硬过滤。
         payload = {
             "hook": truncate(str(item.get("hook") or ""), 120),
             "conflict": truncate(str(item.get("conflict") or ""), 100),
@@ -678,7 +725,7 @@ async def llm_extract_chapter(
             continue
         if payload["release"] == payload["loop"]:
             continue
-        if len(summary) < 30 or len(summary) < len(payload["release"]):
+        if len(summary) < 20:
             rebuilt = _readable_summary(
                 payload["hook"], payload["release"], payload["loop"]
             )
@@ -956,11 +1003,9 @@ STORY_SYSTEM = (
 
 
 def _story_sentence(text: str) -> str:
-    """Story cards must name their subjects; ambiguous pronouns are dropped."""
-    clean = _clean_sentence(text)
-    if re.match(r"^(他们|她们|他|她|它|其)", clean):
-        return ""
-    return clean
+    """Normalize story-card text.  Subject/alias quality is judged by the LLM
+    reviewer rather than a hard-coded pronoun/keyword filter."""
+    return _clean_sentence(text)
 
 
 def _default_phase(index: int, total: int) -> str:
@@ -1002,7 +1047,12 @@ async def llm_story_card(
     cards: list[dict[str, Any]],
     main_name: str = "",
     role_map: dict[str, str] | None = None,
+    log: Callable[[str, str, dict[str, Any] | None], None] | None = None,
 ) -> dict[str, Any] | None:
+    def _log(status: str, message: str, detail: dict[str, Any] | None = None) -> None:
+        if log:
+            log(status, message, detail)
+
     arc_title = f"{arc[0]['title']} — {arc[-1]['title']}"
     digest = _chapter_digest(arc, cards)
     mapping = "、".join(
@@ -1051,6 +1101,7 @@ async def llm_story_card(
     )
     data = llm.parse_json_object(content)
     if not data:
+        _log("reject", "故事卡模型返回不是合法 JSON 对象", {"content_head": truncate(content, 200)})
         return None
 
     raw_steps = data.get("steps") or []
@@ -1073,6 +1124,7 @@ async def llm_story_card(
             "substeps": [truncate(str(x), 120) for x in subs if str(x).strip()][:3],
         })
     if len(steps) < 4:
+        _log("reject", f"故事卡有效步骤不足 4 个（{len(steps)}）", {"raw_steps": len(raw_steps)})
         return None
     for i, step in enumerate(steps):
         if not step["phase"]:
@@ -1082,10 +1134,12 @@ async def llm_story_card(
     bright = truncate(str(lines_raw.get("bright") or ""), 140)
     dark = truncate(str(lines_raw.get("dark") or ""), 140)
     if not bright or not dark:
+        _log("reject", "故事卡缺少明线或暗线")
         return None
     goal = truncate(_story_sentence(str(data.get("goal") or "")), 140)
     outcome = truncate(_story_sentence(str(data.get("outcome") or "")), 220)
     if not goal or not outcome:
+        _log("reject", "故事卡缺少目标或最终结果（goal/outcome）")
         return None
     impact_raw = data.get("impact") if isinstance(data.get("impact"), dict) else {}
     card = {
@@ -1135,8 +1189,6 @@ def _story_quality(card: dict[str, Any]) -> float:
     q += 6 if lines.get("bright") and lines.get("dark") else 0
     summary = card.get("summary") or ""
     q += 8 if len(summary) >= 80 else (4 if len(summary) >= 50 else 0)
-    if any(k in summary for k in ("起：", "转：", "合：", "因为", "随后", "最终", "却")):
-        q += 6
     q += 8 if card.get("source") == "llm" else 0
     title = card.get("title") or ""
     q += 6 if title and "章" not in title else 2
@@ -1147,8 +1199,18 @@ async def llm_story_review(
     card: dict[str, Any],
     digest: str,
     main_name: str = "",
+    log: Callable[[str, str, dict[str, Any] | None], None] | None = None,
 ) -> dict[str, Any] | None:
-    """Second pass: a story card without a real 合 is rejected or rewritten."""
+    """Second pass: the LLM judges completeness/quality and can rewrite the card.
+
+    No keyword blacklists here: the reviewer model returns verdict, numeric
+    quality and (when needed) a rewritten card.  Unwrapped card objects are
+    also accepted so model formatting quirks cannot silently drop every card.
+    """
+    def _log(status: str, message: str, detail: dict[str, Any] | None = None) -> None:
+        if log:
+            log(status, message, detail)
+
     payload = card.get("payload") or {}
     current = {
         "title": card.get("title"),
@@ -1163,19 +1225,37 @@ async def llm_story_review(
         "review",
         [
             {"role": "system", "content": STORY_SYSTEM},
-            {"role": "user", "content": f"""你是故事卡审稿编辑。检查下面这张故事卡是否完整、可读。
+            {"role": "user", "content": f"""你是故事卡审稿编辑。检查下面这张故事卡是否完整、可读、可复用。
 
 合格标准：
 1. summary 让人不看正文也知道发生了什么故事：起因、主角目标、主要阻碍、转折、最终结局。
 2. 必须真的写到“合”：outcome 和 phase=合 的步骤写的是最终结果（得到/失去什么，关系、地位、事业或悬念发生了什么不可逆变化）。
-3. 不允许把“决心离开”“决定分手”“正面相遇”“攥紧裙摆强撑”“得知真相”当作结局——这些是转折或悬念。
-4. 不允许镜头语言（镜头切到/切回/画面/特写/拉远）或逐动作流水账。
-5. 人物用角色代称（男主/女主/男反/女反/配角1…），不用指代不明的他/她。
+3. 不把未完成的转折或悬念当作结局（例如刚决定离开、刚决定分手、刚正面相遇、刚得知真相）。
+4. 不写镜头语言（镜头切到/切回/画面/特写/拉远）或逐动作流水账。
+5. 人物称呼清楚：用角色代称（男主/女主/男反/女反/配角1…）或明确称谓，不要连续用指代不明的他/她。
 
-如果已经合格，原样返回。如果不合格，根据材料改写一张完整故事卡，返回同样 JSON 结构。
-如果材料不足以补全真正的结局，返回 {{}}。
+如果已经合格，verdict 填 "pass"，并在 card 里原样带上当前故事卡。
+如果不合格但剧情材料足以改写，verdict 填 "rewrite"，并在 card 里返回改写后的完整故事卡（同样 JSON 结构，至少 4 个步骤）。
+如果剧情材料不足以支撑完整结局，verdict 填 "reject"，card 填 {{}}。
+quality 用 0-100 的整数评价这张卡作为“可复用剧情蓝图”的质量：结构完整度、因果清晰度、可迁移性、信息密度。
 
-返回格式：{{"card": {{...完整故事卡...}}}} 或 {{}}
+只输出 JSON 对象：
+{{
+  "verdict": "pass" | "rewrite" | "reject",
+  "quality": 0-100,
+  "issues": ["不合格的具体原因，合格则为空数组"],
+  "card": {{
+    "title": "6-14 字故事名",
+    "goal": "20-40 字",
+    "summary": "80-150 字，起因→目标→阻碍→转折→结局",
+    "steps": [{{"phase": "起|承|转|合", "title": "6-12 字", "description": "60-140 字", "substeps": []}}],
+    "outcome": "40-80 字最终结果",
+    "lines": {{"bright": "明线", "dark": "暗线"}},
+    "impact": {{"characters": "", "plot": "", "world": ""}},
+    "tags": ["3-5 个短标签"],
+    "intensity": 1-5
+  }}
+}}
 
 当前故事卡：
 {json.dumps(current, ensure_ascii=False)}
@@ -1187,83 +1267,114 @@ async def llm_story_review(
         max_tokens=2600,
     )
     data = llm.parse_json_object(content)
-    revised = data.get("card") if isinstance(data, dict) else None
-    if not isinstance(revised, dict):
+    if not isinstance(data, dict) or not data:
+        _log("reject", "审稿模型返回不是合法 JSON 对象", {"content_head": truncate(content, 200)})
         return None
 
-    raw_steps = revised.get("steps") or []
-    steps = []
-    phases = {"起", "承", "转", "合"}
-    for step in raw_steps:
-        if not isinstance(step, dict):
-            continue
-        desc = _story_sentence(str(step.get("description") or ""))
-        if len(desc) < 30:
-            continue
-        phase = str(step.get("phase") or "").strip()
-        if phase not in phases:
-            phase = ""
-        steps.append({
-            "phase": phase,
-            "title": truncate(str(step.get("title") or "").strip(), 24),
-            "description": truncate(desc, 220),
-            "substeps": [truncate(str(x), 120) for x in (step.get("substeps") or []) if str(x).strip()][:3],
-        })
+    verdict = str(data.get("verdict") or "").strip().lower()
+    revised = data.get("card") if isinstance(data.get("card"), dict) else None
+    if not revised and isinstance(data.get("steps"), list):
+        # Some models return the rewritten card directly instead of wrapping it.
+        revised = data
+    if revised is not None and not revised:
+        revised = None
+
+    if verdict in ("reject", "rejected", "fail", "failed", "invalid", "不合格"):
+        _log(
+            "reject",
+            "审稿判定材料不足以补全真正的结局",
+            {"issues": data.get("issues") or []},
+        )
+        return None
+
+    def _parse_steps(raw_steps: Any) -> list[dict[str, Any]]:
+        steps: list[dict[str, Any]] = []
+        phases = {"起", "承", "转", "合"}
+        for step in raw_steps or []:
+            if not isinstance(step, dict):
+                continue
+            desc = _story_sentence(str(step.get("description") or "").strip())
+            if len(desc) < 30:
+                continue
+            phase = str(step.get("phase") or "").strip()
+            if phase not in phases:
+                phase = ""
+            steps.append({
+                "phase": phase,
+                "title": truncate(str(step.get("title") or "").strip(), 24),
+                "description": truncate(desc, 220),
+                "substeps": [
+                    truncate(str(x), 120)
+                    for x in (step.get("substeps") or [])
+                    if str(x).strip()
+                ][:3],
+            })
+        for i, step in enumerate(steps):
+            if not step["phase"]:
+                step["phase"] = _default_phase(i, len(steps))
+        return steps
+
+    original_steps = payload.get("steps") or []
+    revised_steps = _parse_steps(revised.get("steps")) if revised else []
+    steps = revised_steps if len(revised_steps) >= 4 else original_steps
     if len(steps) < 4:
+        _log("reject", f"审稿后有效步骤不足 4 个（{len(steps)}）")
         return None
-    for i, step in enumerate(steps):
-        if not step["phase"]:
-            step["phase"] = _default_phase(i, len(steps))
 
-    summary = _story_sentence(str(revised.get("summary") or ""))
-    goal = _story_sentence(str(revised.get("goal") or ""))
-    outcome = _story_sentence(str(revised.get("outcome") or ""))
+    summary = _story_sentence(str((revised or {}).get("summary") or card.get("summary") or ""))
+    goal = _story_sentence(str((revised or {}).get("goal") or payload.get("goal") or ""))
+    outcome = _story_sentence(str((revised or {}).get("outcome") or payload.get("outcome") or ""))
     if not summary or not goal or not outcome:
+        _log("reject", "审稿后故事卡仍缺少 summary/goal/outcome")
         return None
-    card["title"] = truncate(str(revised.get("title") or card["title"]).strip(), 24)
+
+    card["title"] = truncate(
+        str((revised or {}).get("title") or card.get("title") or "").strip(), 24
+    )
     card["summary"] = truncate(summary, 240)
     payload["goal"] = truncate(goal, 140)
     payload["outcome"] = truncate(outcome, 220)
     payload["steps"] = steps
-    lines = revised.get("lines") if isinstance(revised.get("lines"), dict) else {}
+    lines = (revised or {}).get("lines") if isinstance((revised or {}).get("lines"), dict) else {}
     if lines.get("bright") and lines.get("dark"):
         payload["lines"] = {
             "bright": truncate(str(lines["bright"]), 140),
             "dark": truncate(str(lines["dark"]), 140),
         }
-    impact = revised.get("impact") if isinstance(revised.get("impact"), dict) else {}
+    impact = (revised or {}).get("impact") if isinstance((revised or {}).get("impact"), dict) else {}
+    payload.setdefault("impact", {})
     for key in ("characters", "plot", "world"):
         if impact.get(key):
             payload["impact"][key] = truncate(str(impact[key]), 160)
-    card["quality"] = _story_quality(card)
+    tags = (revised or {}).get("tags")
+    if isinstance(tags, list) and tags:
+        card["tags"] = [truncate(str(t), 12) for t in tags if str(t).strip()][:5]
+    try:
+        if (revised or {}).get("intensity") is not None:
+            card["intensity"] = max(1, min(5, int((revised or {}).get("intensity"))))
+    except (TypeError, ValueError):
+        pass
+
+    issues = data.get("issues")
+    if isinstance(issues, list) and issues:
+        payload["review_issues"] = [truncate(str(x), 120) for x in issues if str(x).strip()][:5]
+
+    raw_quality = data.get("quality")
+    try:
+        q = float(raw_quality)
+        if 0 <= q <= 100:
+            card["quality"] = round(q, 1)
+        else:
+            card["quality"] = _story_quality(card)
+    except (TypeError, ValueError):
+        card["quality"] = _story_quality(card)
+
+    _log(
+        "ok" if verdict in ("pass", "rewrite", "keep", "ok") else "info",
+        f"审稿完成（{verdict or 'pass'}）：{card['title']}",
+        {"quality": card["quality"], "verdict": verdict or "pass", "issues": issues or []},
+    )
     return card
-
-
-    payload = card.get("payload") or {}
-    steps = payload.get("steps") or []
-    q = min(len(steps), 6) / 6 * 30
-    lengths = [len(s.get("description") or "") for s in steps]
-    avg = sum(lengths) / len(lengths) if lengths else 0
-    q += min(avg, 80) / 80 * 20
-    phases = {str(s.get("phase") or "") for s in steps}
-    if {"起", "承", "转", "合"} <= phases:
-        q += 10
-    elif len(phases & {"起", "承", "转", "合"}) >= 3:
-        q += 4
-    impact = payload.get("impact") or {}
-    q += 6 * sum(1 for key in ("characters", "plot", "world") if impact.get(key))
-    q += 8 if payload.get("goal") else 0
-    q += 10 if len(payload.get("outcome") or "") >= 20 else 0
-    lines = payload.get("lines") or {}
-    q += 6 if lines.get("bright") and lines.get("dark") else 0
-    summary = card.get("summary") or ""
-    q += 8 if len(summary) >= 80 else (4 if len(summary) >= 50 else 0)
-    if any(k in summary for k in ("起：", "转：", "合：", "因为", "随后", "最终", "却")):
-        q += 6
-    q += 8 if card.get("source") == "llm" else 0
-    title = card.get("title") or ""
-    q += 6 if title and "章" not in title else 2
-    return round(min(100.0, q), 1)
 
 
 def _strip_type_prefix(title: str) -> str:
@@ -2066,6 +2177,7 @@ async def extract_novel(
     use_llm: bool = True,
     progress: Progress = None,
     should_cancel: Callable[[], bool] | None = None,
+    job_id: str = "",
 ) -> dict[str, Any]:
     """Public entry: resumable pipeline with per-model token accounting."""
     with usage.track() as tracker:
@@ -2076,6 +2188,7 @@ async def extract_novel(
                 progress=progress,
                 should_cancel=should_cancel,
                 tracker=tracker,
+                job_id=job_id,
             )
         except BaseException as exc:
             snapshot = usage.snapshot(tracker)
@@ -2126,6 +2239,7 @@ async def _extract_novel(
     progress: Progress = None,
     should_cancel: Callable[[], bool] | None = None,
     tracker: dict[str, Any] | None = None,
+    job_id: str = "",
 ) -> dict[str, Any]:
     settings = llm.resolve_llm()
     llm_ready = use_llm and settings.enabled
@@ -2133,6 +2247,9 @@ async def _extract_novel(
     def report(p: float, msg: str) -> None:
         if progress:
             progress(p, msg)
+
+    def elog(stage: str, status: str, message: str, detail: dict[str, Any] | None = None) -> None:
+        log_extract(novel_id, stage, status, message, detail, job_id=job_id)
 
     def check_cancel() -> None:
         if should_cancel and should_cancel():
@@ -2184,6 +2301,12 @@ async def _extract_novel(
         raise ValueError("正文为空，无法拆解")
 
     total_chapters = len(chapters)
+    elog(
+        "extract", "start",
+        f"开始拆解《{novel['title']}》：{total_chapters} 章，{len(text)} 字符，"
+        f"模型{'启用' if llm_ready else '未启用'}",
+        {"use_llm": bool(use_llm), "llm_ready": llm_ready, "chapters": total_chapters},
+    )
     total_chars = max(1, len(text))
     signature = extract_state.signature_for(text, use_llm)
     state = extract_state.load(novel_id, signature)
@@ -2507,6 +2630,11 @@ async def _extract_novel(
     detected_names = _detect_names(text)
     main_name = detected_names[0] if detected_names else ""
     arcs = _build_arcs(chapter_records, total_chars)
+    elog(
+        "story", "start",
+        f"生成故事卡：{len(arcs)} 个剧情弧，可用桥段卡 {len(selected)} 张",
+        {"arcs": [f"{a[0]['title']} — {a[-1]['title']}" for a in arcs if a]},
+    )
     story_state: dict[str, Any] = state["stories"]
     consecutive_story_failures = 0
     max_story_failures = _env_int("NOVELBUDDY_MAX_STORY_FAILURES", 3)
@@ -2518,30 +2646,47 @@ async def _extract_novel(
         if key in story_state:
             continue
         check_cancel()
+        arc_label = f"{arc[0]['title']} — {arc[-1]['title']}"
         report(0.66 + 0.16 * (ai / max(1, len(arcs))), f"生成故事卡：{arc[0]['title']}")
         arc_cards = _arc_cards(arc, selected)
         if not (llm_ready and arc_cards):
+            reason = "未启用大模型" if not llm_ready else "该剧情弧没有可用的桥段卡"
             story_state[key] = None
+            elog("story", "skip", f"跳过故事卡 {arc_label}：{reason}",
+                 {"arc": ai, "cards": len(arc_cards)})
             save_state()
             continue
         card: dict[str, Any] | None = None
         digest = _chapter_digest(arc, arc_cards)
+
+        def arc_log(status: str, message: str, detail: dict[str, Any] | None = None,
+                    _ai: int = ai, _label: str = arc_label) -> None:
+            elog("story", status, f"故事卡 {_label}：{message}",
+                 {"arc": _ai, **(detail or {})})
+
         try:
             card = await cancellable(
-                llm_story_card(novel["title"], arc, arc_cards, main_name, role_map)
+                llm_story_card(
+                    novel["title"], arc, arc_cards, main_name, role_map, log=arc_log
+                )
             )
             if card:
-                card = await cancellable(llm_story_review(card, digest, main_name))
+                card = await cancellable(
+                    llm_story_review(card, digest, main_name, log=arc_log)
+                )
                 if card:
                     _anonymize_story(card, role_map)
                     state["llm_used"] = True
+            else:
+                arc_log("reject", "生成阶段未通过校验")
             consecutive_story_failures = 0
         except ExtractionCancelled:
             raise
-        except Exception:
+        except Exception as exc:
             state["llm_failed"] = True
             consecutive_story_failures += 1
             failed_arcs.append(ai)
+            arc_log("error", f"模型调用异常：{str(exc)[:160]}")
             save_state()
             if consecutive_story_failures >= max_story_failures:
                 raise ExtractionPaused("生成故事卡连续失败；进度已保存，可稍后继续拆解")
@@ -2559,9 +2704,20 @@ async def _extract_novel(
             for i in range(len(arcs))
             if story_state.get(str(i))
         ]
+        low_quality = [c for c in story_cards if c["quality"] < STORY_MIN_QUALITY]
+        for c in low_quality:
+            elog("story", "drop", f"质量分低于 {STORY_MIN_QUALITY:g}：{c.get('title','')}",
+                 {"quality": c.get("quality")})
         story_cards = [c for c in story_cards if c["quality"] >= STORY_MIN_QUALITY]
+        before_dedupe = len(story_cards)
         story_cards = _dedupe_story_cards(story_cards)[:MAX_STORY_CARDS]
+        if before_dedupe != len(story_cards):
+            elog("story", "drop", f"去重移除 {before_dedupe - len(story_cards)} 张重复/超限故事卡",
+                 {"before": before_dedupe, "after": len(story_cards)})
         story_pairs, story_model = await _vector_dedupe(story_cards, "story", novel_id)
+        if len(story_pairs) != len(story_cards):
+            elog("story", "drop", f"与知识库重复移除 {len(story_cards) - len(story_pairs)} 张故事卡",
+                 {"before": len(story_cards), "after": len(story_pairs)})
         deduped = int(state.get("deduped") or 0) + (len(story_cards) - len(story_pairs))
         with db.db() as conn:
             old_rows = conn.execute(
@@ -2582,6 +2738,8 @@ async def _extract_novel(
         state["stories_published"] = True
         state["deduped"] = deduped
         save_state()
+        elog("story", "done", f"故事卡发布完成：{len(story_pairs)} 张",
+             {"published": len(story_pairs), "deduped": deduped})
 
     report(0.84, "整理人设卡")
     if not state.get("characters_published"):
@@ -2670,6 +2828,12 @@ async def _extract_novel(
         "engine": "llm+role" if llm_used else "rule",
         "resumed": resumed,
     }
+    elog(
+        "extract", "done",
+        f"拆解完成：桥段卡 {kind_counts['trope']}、故事卡 {kind_counts['story']}、"
+        f"人设卡 {kind_counts['character']}",
+        {"result": result},
+    )
     extract_state.clear(novel_id)
     return result
 
@@ -2695,6 +2859,234 @@ def _group_by_scene(
         b["position"] = round((idx + 1) / max(1, len(scenes_text)), 3)
         grouped.setdefault(idx, []).append(b)
     return grouped
+
+
+def _role_map_for_novel(novel: dict[str, Any]) -> dict[str, str]:
+    raw = novel.get("role_map")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and data:
+                return {str(k): str(v) for k, v in data.items()}
+        except (TypeError, ValueError):
+            pass
+    with db.db() as conn:
+        rows = conn.execute(
+            "SELECT result FROM jobs WHERE novel_id=? AND kind='extract'"
+            " ORDER BY created_at DESC LIMIT 20",
+            (novel["id"],),
+        ).fetchall()
+    for row in rows:
+        try:
+            result = json.loads(row["result"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        role_map = result.get("role_map") if isinstance(result, dict) else None
+        if isinstance(role_map, dict) and role_map:
+            return {str(k): str(v) for k, v in role_map.items()}
+    return {}
+
+
+async def rebuild_story_cards(
+    novel_id: str,
+    *,
+    use_llm: bool = True,
+    progress: Progress = None,
+    should_cancel: Callable[[], bool] | None = None,
+    job_id: str = "",
+) -> dict[str, Any]:
+    """Regenerate only story cards from already-extracted chapters + trope cards.
+
+    This avoids paying for a full re-extraction when a book already has its
+    chapter/trope data (e.g. an older run produced 0 story cards).
+    """
+    settings = llm.resolve_llm()
+    llm_ready = use_llm and settings.enabled
+
+    def report(p: float, msg: str) -> None:
+        if progress:
+            progress(p, msg)
+
+    def elog(stage: str, status: str, message: str,
+             detail: dict[str, Any] | None = None) -> None:
+        log_extract(novel_id, stage, status, message, detail, job_id=job_id)
+
+    def check_cancel() -> None:
+        if should_cancel and should_cancel():
+            raise ExtractionCancelled("已取消生成故事卡")
+
+    async def cancellable(coro):
+        if not should_cancel:
+            return await coro
+        task = asyncio.ensure_future(coro)
+        finished = False
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=1.5)
+                if task in done:
+                    finished = True
+                    return task.result()
+                if should_cancel():
+                    raise ExtractionCancelled("已取消生成故事卡")
+        finally:
+            if not finished and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+
+    with db.db() as conn:
+        novel = db.row(conn.execute("SELECT * FROM novels WHERE id=?", (novel_id,)).fetchone())
+        if not novel:
+            raise ValueError("novel not found")
+        chapter_rows = conn.execute(
+            "SELECT id, idx, title, content FROM chapters WHERE novel_id=? ORDER BY idx",
+            (novel_id,),
+        ).fetchall()
+        beat_rows = conn.execute(
+            "SELECT * FROM beats WHERE novel_id=? AND COALESCE(kind,'trope')='trope'"
+            " ORDER BY position ASC",
+            (novel_id,),
+        ).fetchall()
+
+    chapters = [dict(r) for r in chapter_rows]
+    if not chapters:
+        raise ValueError("这本书还没有章节数据，请先完成一次拆书")
+    total_ch = max(1, len(chapters))
+    for i, ch in enumerate(chapters):
+        ch["position"] = round((i + 1) / total_ch, 3)
+    trope_cards: list[dict[str, Any]] = []
+    for r in beat_rows:
+        d = dict(r)
+        for key in ("tags",):
+            if isinstance(d.get(key), str):
+                try:
+                    d[key] = json.loads(d[key])
+                except (TypeError, ValueError):
+                    d[key] = []
+        if isinstance(d.get("payload"), str):
+            try:
+                d["payload"] = json.loads(d["payload"])
+            except (TypeError, ValueError):
+                d["payload"] = {}
+        trope_cards.append(d)
+    if not trope_cards:
+        raise ValueError("这本书还没有桥段卡，无法生成故事卡")
+
+    role_map = _role_map_for_novel(novel)
+    detected_names = _detect_names(novel.get("content") or "")
+    main_name = detected_names[0] if detected_names else ""
+    total_chars = max(1, len(novel.get("content") or ""))
+    arcs = _build_arcs(chapters, total_chars)
+    elog(
+        "story", "start",
+        f"重新生成故事卡：{len(arcs)} 个剧情弧，{len(chapters)} 章，"
+        f"可用桥段卡 {len(trope_cards)} 张，模型{'启用' if llm_ready else '未启用'}",
+        {"arcs": [f"{a[0]['title']} — {a[-1]['title']}" for a in arcs if a]},
+    )
+    if not llm_ready:
+        elog("story", "skip", "未启用大模型，无法生成故事卡")
+        return {
+            "novel_id": novel_id, "chapters": len(chapters), "arcs": len(arcs),
+            "candidates": 0, "stories": 0, "deduped": 0, "llm_used": False,
+            "engine": "rule", "skipped": True,
+        }
+
+    cards: list[dict[str, Any]] = []
+    llm_used = False
+    for ai, arc in enumerate(arcs):
+        if not arc:
+            continue
+        check_cancel()
+        arc_label = f"{arc[0]['title']} — {arc[-1]['title']}"
+        report(0.1 + 0.7 * (ai / max(1, len(arcs))), f"生成故事卡：{arc[0]['title']}")
+        arc_cards = _arc_cards(arc, trope_cards)
+        if not arc_cards:
+            elog("story", "skip", f"跳过故事卡 {arc_label}：该剧情弧没有可用的桥段卡",
+                 {"arc": ai})
+            continue
+        digest = _chapter_digest(arc, arc_cards)
+
+        def arc_log(status: str, message: str, detail: dict[str, Any] | None = None,
+                    _ai: int = ai, _label: str = arc_label) -> None:
+            elog("story", status, f"故事卡 {_label}：{message}",
+                 {"arc": _ai, **(detail or {})})
+
+        try:
+            card = await cancellable(
+                llm_story_card(
+                    novel["title"], arc, arc_cards, main_name, role_map, log=arc_log
+                )
+            )
+            if not card:
+                arc_log("reject", "生成阶段未通过校验")
+                continue
+            card = await cancellable(
+                llm_story_review(card, digest, main_name, log=arc_log)
+            )
+            if not card:
+                arc_log("reject", "审稿阶段未通过")
+                continue
+            _anonymize_story(card, role_map)
+            cards.append(card)
+            llm_used = True
+        except ExtractionCancelled:
+            raise
+        except Exception as exc:
+            arc_log("error", f"模型调用异常：{str(exc)[:160]}")
+            continue
+
+    low_quality = [c for c in cards if c["quality"] < STORY_MIN_QUALITY]
+    for c in low_quality:
+        elog("story", "drop", f"质量分低于 {STORY_MIN_QUALITY:g}：{c.get('title','')}",
+             {"quality": c.get("quality")})
+    kept = [c for c in cards if c["quality"] >= STORY_MIN_QUALITY]
+    before_dedupe = len(kept)
+    kept = _dedupe_story_cards(kept)[:MAX_STORY_CARDS]
+    if before_dedupe != len(kept):
+        elog("story", "drop", f"去重移除 {before_dedupe - len(kept)} 张重复/超限故事卡",
+             {"before": before_dedupe, "after": len(kept)})
+    report(0.85, "故事卡去重与发布")
+    story_pairs, story_model = await _vector_dedupe(kept, "story", novel_id)
+    if len(story_pairs) != len(kept):
+        elog("story", "drop", f"与知识库重复移除 {len(kept) - len(story_pairs)} 张故事卡",
+             {"before": len(kept), "after": len(story_pairs)})
+    deduped = len(kept) - len(story_pairs)
+    with db.db() as conn:
+        old_rows = conn.execute(
+            "SELECT id FROM beats WHERE novel_id=? AND kind='story'", (novel_id,)
+        ).fetchall()
+        for r in old_rows:
+            conn.execute("DELETE FROM beats_fts WHERE beat_id=?", (r["id"],))
+            conn.execute(
+                "DELETE FROM embeddings WHERE owner_type='beat' AND owner_id=?",
+                (r["id"],),
+            )
+            conn.execute("DELETE FROM beats WHERE id=?", (r["id"],))
+        for card, vec in story_pairs:
+            _insert_card(
+                conn, novel_id, None, card.get("chapter_title", ""), None, card,
+                kind="story", vector=vec, embed_model=story_model,
+            )
+        conn.execute(
+            "UPDATE novels SET status='ready', updated_at=? WHERE id=?",
+            (db.now(), novel_id),
+        )
+    result = {
+        "novel_id": novel_id,
+        "chapters": len(chapters),
+        "arcs": len(arcs),
+        "candidates": len(cards),
+        "stories": len(story_pairs),
+        "deduped": deduped,
+        "llm_used": llm_used,
+        "engine": "llm+role" if llm_used else "rule",
+    }
+    elog("story", "done", f"故事卡生成完成：发布 {len(story_pairs)} 张",
+         {"result": result})
+    report(1.0, "故事卡生成完成")
+    return result
 
 
 def analyze_text(text: str) -> dict[str, Any]:

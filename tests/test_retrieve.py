@@ -108,3 +108,17 @@ def test_quality_is_exposed_and_ranked(kb_novel_id):
     assert all("quality" in b and b["quality"] > 0 for b in res["results"])
     scores = [b["quality"] for b in res["results"]]
     assert scores == sorted(scores, reverse=True)
+
+
+def test_search_can_restrict_to_selected_novels(kb_novel_id):
+    # 只允许检索指定作品；用不存在的作品 id 应返回空结果
+    res = retrieve.search("退婚打脸", precision=3, limit=5, novel_ids=[kb_novel_id])
+    assert res["results"]
+    assert all(b["novel_id"] == kb_novel_id for b in res["results"])
+
+    empty = retrieve.search("退婚打脸", precision=3, limit=5, novel_ids=["nonexistent"])
+    assert empty["results"] == []
+
+    # 空列表/None 表示不限定范围
+    all_res = retrieve.search("退婚打脸", precision=3, limit=5, novel_ids=[])
+    assert all_res["results"]

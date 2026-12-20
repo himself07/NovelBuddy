@@ -98,6 +98,7 @@ class ChatRequest(BaseModel):
     selection_start: int | None = None
     selection_end: int | None = None
     context_chapters: list[int] = []
+    kb_novel_ids: list[str] = []
     mentions: list[dict[str, Any]] = []
     path: str | None = None
     file_text: str | None = None
@@ -336,7 +337,7 @@ def _launch_extract_job(job_id: str, novel_id: str, use_llm: bool) -> None:
 
 def _active_extract_job(conn, novel_id: str) -> str | None:
     row = conn.execute(
-        "SELECT id FROM jobs WHERE novel_id=? AND kind='extract'"
+        "SELECT id FROM jobs WHERE novel_id=? AND kind IN ('extract','stories')"
         " AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1",
         (novel_id,),
     ).fetchone()
@@ -418,6 +419,7 @@ async def _run_extract_job_inner(job_id: str, novel_id: str, use_llm: bool) -> N
             use_llm=use_llm,
             progress=progress,
             should_cancel=lambda: _cancel_requested(job_id),
+            job_id=job_id,
         )
         with db.db() as conn:
             db.update_job(
@@ -438,6 +440,7 @@ async def _run_extract_job_inner(job_id: str, novel_id: str, use_llm: bool) -> N
             )
     except Exception as exc:
         msg = str(exc)[:400] or exc.__class__.__name__
+        extract.log_extract(novel_id, "extract", "error", msg, job_id=job_id)
         res = _failure_result(novel_id, use_llm, msg, exc)
         status = "interrupted" if isinstance(exc, extract.ExtractionPaused) else "error"
         with db.db() as conn:
@@ -445,6 +448,67 @@ async def _run_extract_job_inner(job_id: str, novel_id: str, use_llm: bool) -> N
             conn.execute(
                 "UPDATE novels SET status=? WHERE id=?",
                 ("interrupted" if res.get("resumable") else "error", novel_id),
+            )
+
+
+async def _run_story_job(job_id: str, novel_id: str, use_llm: bool) -> None:
+    heartbeat = asyncio.create_task(_job_heartbeat(job_id))
+    try:
+        async with _extract_sem:
+            await _run_story_job_inner(job_id, novel_id, use_llm)
+    finally:
+        heartbeat.cancel()
+        try:
+            await heartbeat
+        except asyncio.CancelledError:
+            pass
+
+
+async def _run_story_job_inner(job_id: str, novel_id: str, use_llm: bool) -> None:
+    def progress(p: float, msg: str) -> None:
+        with db.db() as conn:
+            db.update_job(conn, job_id, progress=p, message=msg, status="running")
+
+    if _cancel_requested(job_id):
+        with db.db() as conn:
+            db.update_job(conn, job_id, status="canceled", message="已取消",
+                          result={"novel_id": novel_id, "stories": 0, "canceled": True})
+            conn.execute(
+                "UPDATE novels SET status='ready' WHERE id=? AND status='processing'",
+                (novel_id,),
+            )
+        return
+    try:
+        result = await extract.rebuild_story_cards(
+            novel_id,
+            use_llm=use_llm,
+            progress=progress,
+            should_cancel=lambda: _cancel_requested(job_id),
+            job_id=job_id,
+        )
+        with db.db() as conn:
+            db.update_job(
+                conn, job_id, status="done", progress=1.0,
+                message="故事卡生成完成", result={**result, "use_llm": use_llm},
+            )
+    except extract.ExtractionCancelled:
+        extract.log_extract(novel_id, "story", "canceled", "已取消生成故事卡", job_id=job_id)
+        with db.db() as conn:
+            db.update_job(conn, job_id, status="canceled", message="已取消生成故事卡",
+                          result={"novel_id": novel_id, "stories": 0, "canceled": True})
+            conn.execute(
+                "UPDATE novels SET status='ready' WHERE id=? AND status='processing'",
+                (novel_id,),
+            )
+    except Exception as exc:
+        msg = str(exc)[:400] or exc.__class__.__name__
+        extract.log_extract(novel_id, "story", "error", msg, job_id=job_id)
+        with db.db() as conn:
+            db.update_job(conn, job_id, status="error", message=msg,
+                          result={"novel_id": novel_id, "error": msg})
+            conn.execute(
+                "UPDATE novels SET status='ready' WHERE id=? AND status='processing'",
+                (novel_id,),
             )
 
 
@@ -1107,6 +1171,40 @@ async def re_extract(
     job_id = _create_job("extract", novel_id, meta={"use_llm": use_llm})
     _launch_extract_job(job_id, novel_id, use_llm)
     return {"job_id": job_id}
+
+
+@app.post("/api/kb/{novel_id}/stories")
+async def rebuild_stories(
+    novel_id: str,
+    use_llm: bool = Query(True),
+):
+    """Regenerate story cards only, reusing existing chapters/trope cards."""
+    _reclaim_stale_jobs()
+    with db.db() as conn:
+        novel = _assert_novel(conn, novel_id)
+        if novel.get("kind") != "kb":
+            raise HTTPException(400, "只有知识库参考作品可以生成故事卡")
+        active = _active_extract_job(conn, novel_id)
+        if active:
+            return {"job_id": active, "already_running": True}
+        chapter_count = conn.execute(
+            "SELECT COUNT(*) c FROM chapters WHERE novel_id=?", (novel_id,)
+        ).fetchone()["c"]
+        if not chapter_count:
+            raise HTTPException(400, "这本书还没有章节数据，请先完成一次拆书")
+        conn.execute("UPDATE novels SET status='processing' WHERE id=?", (novel_id,))
+    job_id = _create_job("stories", novel_id, meta={"use_llm": use_llm})
+    task = asyncio.create_task(_run_story_job(job_id, novel_id, use_llm))
+    _extract_tasks.add(task)
+    task.add_done_callback(_extract_tasks.discard)
+    return {"job_id": job_id}
+
+
+@app.get("/api/novels/{novel_id}/extract-logs")
+async def get_extract_logs(novel_id: str, limit: int = 200):
+    with db.db() as conn:
+        _assert_novel(conn, novel_id)
+    return {"logs": extract.list_extract_logs(novel_id, limit=limit)}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -1879,6 +1977,21 @@ async def chat(req: ChatRequest):
                     draft_text = row["content"] or ""
                 all_text = draft_text
 
+    kb_ids: list[str] = []
+    kb_titles: list[str] = []
+    if req.kb_novel_ids and req.mode == "deep":
+        wanted_ids = [str(i) for i in req.kb_novel_ids if i]
+        if wanted_ids:
+            with db.db() as conn:
+                marks = ",".join("?" for _ in wanted_ids)
+                rows = conn.execute(
+                    f"SELECT id, title FROM novels WHERE kind='kb' AND id IN ({marks})",
+                    wanted_ids,
+                ).fetchall()
+            found = {r["id"]: r["title"] for r in rows}
+            kb_ids = [i for i in wanted_ids if i in found]
+            kb_titles = [found[i] for i in kb_ids]
+
     context = {
         "novel_title": novel_title,
         "draft": draft_text,
@@ -1893,6 +2006,8 @@ async def chat(req: ChatRequest):
         "mentions": mentions_module.resolve(all_text, req.mentions, message),
         "rules": novel_rules,
         "novel_id": req.novel_id,
+        "kb_novel_ids": kb_ids,
+        "kb_novel_titles": kb_titles,
     }
 
     if files:
