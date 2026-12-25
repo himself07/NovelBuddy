@@ -7,9 +7,9 @@ offline in local demo mode.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,7 +23,7 @@ SKILLS_DIR = Path(os.environ.get("NOVELBUDDY_SKILLS_DIR", ROOT / "skills"))
 AGENT_ASSETS_DIR = Path(
     os.environ.get("NOVELBUDDY_AGENT_ASSETS_DIR", ROOT / "agent_assets")
 )
-MODEL_CONFIG_PATH = DATA_DIR / "model_config.json"
+ENV_PATH = ROOT / ".env"
 
 APP_NAME = "NovelBuddy"
 APP_TAGLINE = "网文灵感引擎"
@@ -37,6 +37,8 @@ class Provider:
     default_model: str
     env_key: str
     embed_model: str | None = None
+    env_base_key: str = ""
+    env_model_key: str = ""
 
 
 PROVIDERS: dict[str, Provider] = {
@@ -47,6 +49,11 @@ PROVIDERS: dict[str, Provider] = {
     "deepseek": Provider(
         "deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat",
         "DEEPSEEK_API_KEY",
+    ),
+    "gemini": Provider(
+        "gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
+        "gemini-2.5-flash", "GEMINI_API_KEY",
+        env_base_key="GEMINI_BASE_URL", env_model_key="GEMINI_MODEL",
     ),
     "dashscope": Provider(
         "dashscope", "通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -92,7 +99,7 @@ def load_env_files() -> list[str]:
     Values already present in the real environment always win.
     """
     loaded: list[str] = []
-    env_path = ROOT / ".env"
+    env_path = Path(ENV_PATH)
     if env_path.is_file():
         load_dotenv(env_path, override=False)
         loaded.append(".env")
@@ -143,67 +150,82 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
-def _read_model_overlay() -> dict | None:
-    """Settings saved from the admin UI (data/model_config.json), if any."""
-    path = Path(MODEL_CONFIG_PATH)
-    if not path.is_file():
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-    return raw if isinstance(raw, dict) and raw else None
+def _dotenv_value(value: str) -> str:
+    text = "" if value is None else str(value)
+    if text == "":
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9_./:@+\-]+", text):
+        return text
+    escaped = text.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
-def _write_model_overlay(data: dict) -> None:
-    path = Path(MODEL_CONFIG_PATH)
+def _write_env_updates(updates: dict[str, str | None]) -> None:
+    """Update keys in .env in place, preserving comments and unrelated values."""
+    path = Path(ENV_PATH)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    remaining = dict(updates)
+    key_re = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+    out: list[str] = []
+    for line in lines:
+        match = key_re.match(line)
+        if match and match.group(1) in remaining:
+            key = match.group(1)
+            value = remaining.pop(key)
+            if value is not None:
+                out.append(f"{key}={_dotenv_value(value)}")
+            continue
+        out.append(line)
+    appended = [
+        f"{key}={_dotenv_value(value)}"
+        for key, value in remaining.items()
+        if value is not None
+    ]
+    if appended:
+        if out and out[-1].strip():
+            out.append("")
+        out.extend(appended)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
     tmp.replace(path)
+    for key, value in updates.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = str(value)
 
 
-def _overlay_llm_settings(overlay: dict) -> LLMSettings:
-    provider = str(overlay.get("provider") or "custom").strip().lower()
-    if provider == "mock":
-        return LLMSettings("mock", "本地演示引擎", "", "", "", "", "", "", 0.7)
-    preset = PROVIDERS.get(provider)
-    base_url = str(overlay.get("base_url") or "").strip()
-    if not base_url:
-        base_url = preset.base_url if preset else "https://api.openai.com/v1"
-    if not preset:
-        preset = _provider_from_base(base_url)
-    api_key = str(overlay.get("api_key") or "").strip()
-    if not api_key and preset:
-        api_key = _env(preset.env_key) or ""
-        if preset.key in ("glm", "zhipu") and not api_key:
-            api_key = _env("GLM_API_KEY") or _env("ZHIPUAI_API_KEY") or ""
-    if not api_key and provider == "ollama":
-        api_key = "ollama"
-    model = str(overlay.get("model") or "").strip()
-    if not model:
-        model = preset.default_model if preset else "gpt-4o-mini"
-    embed_model = preset.embed_model if preset else ""
-    try:
-        temperature = max(0.0, min(2.0, float(overlay.get("temperature", 0.7))))
-    except (TypeError, ValueError):
-        temperature = 0.7
-    label = preset.label if preset else "自定义模型"
-    return LLMSettings(
-        provider if provider in ("custom", "mock") or preset else "custom",
-        label, api_key, base_url, model, embed_model,
-        base_url, api_key, temperature,
-    )
+def _host(url: str) -> str:
+    return (url or "").split("//")[-1].split("/")[0].lower()
+
+
+def _provider_base(preset: Provider) -> str:
+    return (_env(preset.env_base_key) if preset.env_base_key else "") or preset.base_url
+
+
+def _provider_default_model(preset: Provider) -> str:
+    return (_env(preset.env_model_key) if preset.env_model_key else "") or preset.default_model
+
+
+def _provider_api_key(preset: Provider) -> str:
+    key = _env(preset.env_key)
+    if not key and preset.key in ("glm", "zhipu"):
+        key = _env("GLM_API_KEY") or _env("ZHIPUAI_API_KEY")
+    return key
 
 
 def _provider_from_base(base_url: str) -> Provider | None:
-    host = (base_url or "").split("//")[-1].split("/")[0].lower()
+    host = _host(base_url)
     if not host:
         return None
     for provider in PROVIDERS.values():
-        preset_host = provider.base_url.split("//")[-1].split("/")[0].lower()
-        if preset_host and preset_host == host:
-            return provider
+        candidates = [provider.base_url]
+        if provider.env_base_key:
+            candidates.append(_env(provider.env_base_key))
+        for candidate in candidates:
+            if _host(candidate) == host:
+                return provider
     return None
 
 
@@ -216,70 +238,133 @@ def _mask_key(key: str) -> str:
     return f"{key[:4]}…{key[-4:]}"
 
 
+def _env_temperature() -> float:
+    try:
+        return max(0.0, min(2.0, float(_env("NOVELBUDDY_TEMPERATURE", "0.7") or 0.7)))
+    except ValueError:
+        return 0.7
+
+
 def resolve_llm() -> LLMSettings:
-    """Pick a provider the user has actually configured.
+    """Pick the active model configuration from environment variables / .env.
 
-    Settings saved from the admin UI live in data/model_config.json and take
-    precedence over .env / environment variables. Otherwise explicit
-    NOVELBUDDY_* variables win, then the first well-known provider key found
-    in the environment. With nothing configured the product still works:
-    extraction falls back to the rule engine and chat falls back to the local
-    demo engine.
+    NOVELBUDDY_PROVIDER selects a provider explicitly (the admin UI writes it
+    to .env). Provider-specific variables such as GEMINI_API_KEY /
+    GEMINI_BASE_URL / GEMINI_MODEL take precedence for that provider, with
+    NOVELBUDDY_* as the generic fallback. With nothing configured the product
+    still works offline: extraction uses the rule engine and chat uses the
+    local demo engine.
     """
-    overlay = _read_model_overlay()
-    if overlay:
-        return _overlay_llm_settings(overlay)
-
     forced = _env("NOVELBUDDY_PROVIDER").lower()
-    base = _env("NOVELBUDDY_BASE_URL")
-    key = _env("NOVELBUDDY_API_KEY")
-    model = _env("NOVELBUDDY_MODEL")
-    embed_model = _env("NOVELBUDDY_EMBED_MODEL")
-
     if forced == "mock":
         return LLMSettings("mock", "本地演示引擎", "", "", "", "", "", "", 0.7)
 
-    temperature = float(_env("NOVELBUDDY_TEMPERATURE", "0.7") or 0.7)
+    temperature = _env_temperature()
+    generic_base = _env("NOVELBUDDY_BASE_URL")
+    generic_key = _env("NOVELBUDDY_API_KEY")
+    generic_model = _env("NOVELBUDDY_MODEL")
+    embed_model = _env("NOVELBUDDY_EMBED_MODEL")
+    inferred_generic = _provider_from_base(generic_base)
 
-    if key:
-        preset = PROVIDERS.get(forced) if forced in PROVIDERS else _provider_from_base(base)
-        if preset:
-            return LLMSettings(
-                provider=preset.key,
-                label=preset.label,
-                api_key=key,
-                base_url=base or preset.base_url,
-                model=model or preset.default_model,
-                embed_model=embed_model or (preset.embed_model or ""),
-                embed_base_url=base or preset.base_url,
-                embed_api_key=key,
-                temperature=temperature,
-            )
+    if forced in PROVIDERS:
+        preset = PROVIDERS[forced]
+        generic_matches = (
+            not generic_base
+            or inferred_generic is None
+            or inferred_generic.key == preset.key
+        )
+        key = _provider_api_key(preset) or (generic_key if generic_matches else "")
+        base = (
+            (_env(preset.env_base_key) if preset.env_base_key else "")
+            or (generic_base if generic_matches else "")
+            or preset.base_url
+        )
+        model = (
+            (_env(preset.env_model_key) if preset.env_model_key else "")
+            or (generic_model if generic_matches else "")
+            or preset.default_model
+        )
         return LLMSettings(
-            provider="custom",
-            label="自定义模型",
+            provider=preset.key,
+            label=preset.label,
             api_key=key,
-            base_url=base or "https://api.openai.com/v1",
-            model=model or "gpt-4o-mini",
-            embed_model=embed_model,
-            embed_base_url=base or "https://api.openai.com/v1",
+            base_url=base,
+            model=model,
+            embed_model=embed_model or (preset.embed_model or ""),
+            embed_base_url=base,
             embed_api_key=key,
             temperature=temperature,
         )
 
-    for pkey in list(PROVIDERS):
-        preset = PROVIDERS[pkey]
+    if forced == "custom" or (forced and forced not in ("auto", "env")):
+        base = generic_base or "https://api.openai.com/v1"
+        return LLMSettings(
+            provider="custom",
+            label="自定义模型",
+            api_key=generic_key,
+            base_url=base,
+            model=generic_model or "gpt-4o-mini",
+            embed_model=embed_model,
+            embed_base_url=base,
+            embed_api_key=generic_key,
+            temperature=temperature,
+        )
+
+    if generic_key:
+        if inferred_generic:
+            preset = inferred_generic
+            key = _provider_api_key(preset) or generic_key
+            base = (
+                (_env(preset.env_base_key) if preset.env_base_key else "")
+                or generic_base
+                or preset.base_url
+            )
+            model = (
+                (_env(preset.env_model_key) if preset.env_model_key else "")
+                or generic_model
+                or preset.default_model
+            )
+            return LLMSettings(
+                provider=preset.key,
+                label=preset.label,
+                api_key=key,
+                base_url=base,
+                model=model,
+                embed_model=embed_model or (preset.embed_model or ""),
+                embed_base_url=base,
+                embed_api_key=key,
+                temperature=temperature,
+            )
+        base = generic_base or "https://api.openai.com/v1"
+        return LLMSettings(
+            provider="custom",
+            label="自定义模型",
+            api_key=generic_key,
+            base_url=base,
+            model=generic_model or "gpt-4o-mini",
+            embed_model=embed_model,
+            embed_base_url=base,
+            embed_api_key=generic_key,
+            temperature=temperature,
+        )
+
+    for preset in PROVIDERS.values():
         candidate_key = _env(preset.env_key)
         if not candidate_key:
             continue
+        base = _provider_base(preset)
+        model = _provider_default_model(preset)
+        if inferred_generic and inferred_generic.key == preset.key:
+            base = generic_base or base
+            model = generic_model or model
         return LLMSettings(
-            provider=pkey,
+            provider=preset.key,
             label=preset.label,
             api_key=candidate_key,
-            base_url=base or preset.base_url,
-            model=model or preset.default_model,
+            base_url=base,
+            model=model,
             embed_model=embed_model or (preset.embed_model or ""),
-            embed_base_url=base or preset.base_url,
+            embed_base_url=base,
             embed_api_key=candidate_key,
             temperature=temperature,
         )
@@ -289,32 +374,39 @@ def resolve_llm() -> LLMSettings:
 
 def model_settings_status() -> dict[str, Any]:
     """Safe, masked view of the active agent model configuration."""
-    overlay = _read_model_overlay()
     settings = resolve_llm()
-    if overlay:
-        source = "settings"
-    elif settings.provider == "mock":
+    if settings.provider == "mock":
         source = "mock" if _env("NOVELBUDDY_PROVIDER").lower() == "mock" else "local"
     else:
         source = "env"
+    active_key = settings.provider
+
+    def preset_has_key(preset: Provider) -> bool:
+        return bool(
+            _provider_api_key(preset)
+            or (preset.key == active_key and settings.api_key)
+        )
+
     presets = [
         {
             "key": p.key,
             "label": p.label,
-            "base_url": p.base_url,
-            "default_model": p.default_model,
+            "base_url": _provider_base(p),
+            "default_model": _provider_default_model(p),
             "env_key": p.env_key,
             "embed_model": p.embed_model or "",
+            "has_key": preset_has_key(p),
         }
         for p in PROVIDERS.values()
     ]
     presets.append({
         "key": "custom", "label": "自定义 OpenAI 兼容端点", "base_url": "",
         "default_model": "", "env_key": "NOVELBUDDY_API_KEY", "embed_model": "",
+        "has_key": bool(_env("NOVELBUDDY_API_KEY")),
     })
     presets.append({
         "key": "mock", "label": "强制离线（本地演示引擎）", "base_url": "",
-        "default_model": "", "env_key": "", "embed_model": "",
+        "default_model": "", "env_key": "", "embed_model": "", "has_key": False,
     })
     return {
         "enabled": settings.enabled,
@@ -324,7 +416,7 @@ def model_settings_status() -> dict[str, Any]:
         "base_url": settings.base_url,
         "temperature": settings.temperature,
         "source": source,
-        "config_path": str(MODEL_CONFIG_PATH),
+        "config_path": str(ENV_PATH),
         "has_api_key": bool(settings.api_key),
         "api_key_hint": _mask_key(settings.api_key),
         "env_files": list(ENV_FILES),
@@ -333,52 +425,51 @@ def model_settings_status() -> dict[str, Any]:
 
 
 def save_model_settings(data: dict[str, Any]) -> dict[str, Any]:
-    """Persist admin model settings and apply them immediately."""
+    """Persist admin model settings into .env and apply them immediately."""
     provider = str(data.get("provider") or "custom").strip().lower()
     if provider in ("auto", "env"):
-        clear_model_settings()
-        return model_settings_status()
+        return clear_model_settings()
     if provider not in PROVIDERS and provider not in ("custom", "mock"):
         raise ValueError("不支持的模型服务商")
-    existing = _read_model_overlay() or {}
-    existing_same = str(existing.get("provider") or "") == provider
     if provider == "mock":
-        _write_model_overlay({
-            "provider": "mock", "api_key": "", "base_url": "", "model": "",
-            "temperature": 0.7,
+        _write_env_updates({
+            "NOVELBUDDY_PROVIDER": "mock",
+            "NOVELBUDDY_TEMPERATURE": "0.7",
         })
         return model_settings_status()
 
+    settings = resolve_llm()
+    existing_provider = _env("NOVELBUDDY_PROVIDER").lower() or settings.provider
+    existing_same = existing_provider == provider
     preset = PROVIDERS.get(provider)
+    generic_base = _env("NOVELBUDDY_BASE_URL")
+    generic_model = _env("NOVELBUDDY_MODEL")
+
     base_url = str(data.get("base_url") or "").strip()
     if not base_url:
-        base_url = (existing.get("base_url") if existing_same else "") or (
-            preset.base_url if preset else ""
-        )
+        if preset:
+            base_url = _provider_base(preset)
+        elif existing_same:
+            base_url = generic_base
     if not base_url:
         raise ValueError("请填写 Base URL（OpenAI 兼容端点，例如 https://api.deepseek.com/v1）")
     model = str(data.get("model") or "").strip()
     if not model:
-        model = (existing.get("model") if existing_same else "") or (
-            preset.default_model if preset else ""
-        )
+        if preset:
+            model = _provider_default_model(preset)
+        elif existing_same:
+            model = generic_model
     if not model:
         raise ValueError("请填写模型名，例如 deepseek-chat")
 
     supplied_key = str(data.get("api_key") or "").strip()
-    if not supplied_key and existing_same:
-        supplied_key = str(existing.get("api_key") or "").strip()
-    fallback_key = ""
     if not supplied_key:
-        if preset:
-            fallback_key = _env(preset.env_key)
-            if preset.key in ("glm", "zhipu") and not fallback_key:
-                fallback_key = _env("GLM_API_KEY") or _env("ZHIPUAI_API_KEY")
-        if not fallback_key:
+        fallback_key = _provider_api_key(preset) if preset else ""
+        if not fallback_key and existing_same:
             fallback_key = _env("NOVELBUDDY_API_KEY")
-        if provider == "ollama":
-            supplied_key = "ollama"
-        elif not fallback_key:
+        if not fallback_key and provider == "ollama":
+            fallback_key = "ollama"
+        if not fallback_key:
             raise ValueError(
                 "缺少 API Key：请在输入框填写，或先设置对应服务商的环境变量"
             )
@@ -386,22 +477,45 @@ def save_model_settings(data: dict[str, Any]) -> dict[str, Any]:
         temperature = max(0.0, min(2.0, float(data.get("temperature", 0.7))))
     except (TypeError, ValueError):
         temperature = 0.7
-    _write_model_overlay({
-        "provider": provider,
-        "base_url": base_url,
-        "model": model,
-        "api_key": supplied_key,
-        "temperature": temperature,
+
+    updates: dict[str, str | None] = {}
+    previous_preset = (
+        PROVIDERS.get(existing_provider)
+        if existing_provider in PROVIDERS
+        else _provider_from_base(generic_base)
+    )
+    if previous_preset and previous_preset.key != provider:
+        previous_key = _env("NOVELBUDDY_API_KEY")
+        if previous_key and not _provider_api_key(previous_preset):
+            updates[previous_preset.env_key] = previous_key
+
+    updates.update({
+        "NOVELBUDDY_PROVIDER": provider,
+        "NOVELBUDDY_BASE_URL": base_url,
+        "NOVELBUDDY_MODEL": model,
+        "NOVELBUDDY_TEMPERATURE": str(temperature),
     })
+    if preset:
+        if preset.env_base_key:
+            updates[preset.env_base_key] = base_url
+        if preset.env_model_key:
+            updates[preset.env_model_key] = model
+        if supplied_key:
+            updates[preset.env_key] = supplied_key
+        elif provider == "ollama" and not _provider_api_key(preset):
+            updates[preset.env_key] = "ollama"
+    elif supplied_key:
+        updates["NOVELBUDDY_API_KEY"] = supplied_key
+    _write_env_updates(updates)
     return model_settings_status()
 
 
 def clear_model_settings() -> dict[str, Any]:
-    path = Path(MODEL_CONFIG_PATH)
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    """Drop the explicit provider choice and let .env auto-detection decide."""
+    _write_env_updates({
+        "NOVELBUDDY_PROVIDER": None,
+        "NOVELBUDDY_TEMPERATURE": None,
+    })
     return model_settings_status()
 
 
@@ -458,17 +572,15 @@ def _provider_for_model(model: str) -> Provider | None:
         return PROVIDERS["dashscope"]
     if low.startswith("moonshot") or low.startswith("kimi"):
         return PROVIDERS["moonshot"]
+    if low.startswith("gemini"):
+        return PROVIDERS["gemini"]
     return None
 
 
 def _key_for_provider(preset: Provider) -> str:
-    key = _env(preset.env_key)
+    key = _provider_api_key(preset)
     if key:
         return key
-    if preset.key in ("glm", "zhipu"):
-        key = _env("GLM_API_KEY") or _env("ZHIPUAI_API_KEY")
-        if key:
-            return key
     chat = resolve_llm()
     host = chat.base_url.split("//")[-1].split("/")[0].lower()
     preset_host = preset.base_url.split("//")[-1].split("/")[0].lower()

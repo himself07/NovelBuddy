@@ -17,6 +17,7 @@ from agentscope.tool import Toolkit
 from agentscope.skill import LocalSkillLoader
 
 from . import agent_assets
+from . import cards as cards_module
 from . import chapters as chapters_module
 from . import db, editops, retrieve, skills_store, story_state
 from . import memory_index
@@ -103,6 +104,8 @@ def search_beats(
 def read_beat(beat_id: str) -> str:
     """读取一张卡片的完整内容（桥段卡含原文场景；故事卡含分步剧情；人设卡含性格与行为逻辑），用于深入分析或改写参考。
 
+    需要一次读多张卡时改用 read_beats，不要逐张调用。
+
     Args:
         beat_id: 卡片 id，来自 search_beats 结果中的 [beat_id: ...]。
     """
@@ -126,10 +129,17 @@ def read_beat(beat_id: str) -> str:
     ]
     if kind == "story":
         lines.append(f"故事梗概：{beat['summary']}")
-        for i, step in enumerate(payload.get("steps") or [], 1):
-            lines.append(f"剧情{i}·{step.get('title','')}：{step.get('description','')}")
+        if payload.get("goal"):
+            lines.append(f"主角目标：{payload['goal']}")
+        steps = payload.get("steps") or []
+        lines.append(f"剧情点（共 {len(steps)} 点）：")
+        for i, step in enumerate(steps, 1):
+            phase = f"[{step.get('phase')}]" if step.get("phase") else ""
+            lines.append(f"{i}. {phase}{step.get('title','')}：{step.get('description','')}")
             for sub in step.get("substeps") or []:
                 lines.append(f"  - {sub}")
+        if payload.get("outcome"):
+            lines.append(f"最终结局：{payload['outcome']}")
         lines_obj = payload.get("lines") or {}
         if lines_obj.get("bright") or lines_obj.get("dark"):
             lines.append(f"明线：{lines_obj.get('bright','')}")
@@ -138,6 +148,15 @@ def read_beat(beat_id: str) -> str:
         for label, key in (("角色影响", "characters"), ("剧情影响", "plot"), ("格局影响", "world")):
             if impact.get(key):
                 lines.append(f"{label}：{impact[key]}")
+        quotes = payload.get("quotes") or []
+        if quotes:
+            lines.append("原文引用：")
+            for q in quotes[:4]:
+                if isinstance(q, dict):
+                    ch = f"（{q.get('chapter')}）" if q.get("chapter") else ""
+                    lines.append(f"「{q.get('text') or ''}」{ch}")
+                elif q:
+                    lines.append(f"「{q}」")
     elif kind == "character":
         lines.append(f"一句话概述：{beat['summary']}")
         if payload.get("contrast"):
@@ -160,6 +179,82 @@ def read_beat(beat_id: str) -> str:
         lines.append(f"可迁移模板：{beat['template']}")
         lines.append(f"标签：{'、'.join(beat.get('tags') or [])}")
         lines.append(f"原文场景：\n{beat.get('scene_text') or beat.get('excerpt') or ''}")
+    return "\n".join(lines)
+
+
+def _split_list_spec(spec: str) -> list[str]:
+    raw = str(spec or "").replace("，", ",").replace("、", ",")
+    raw = raw.replace("；", ",").replace(";", ",").replace("\r", "\n")
+    out: list[str] = []
+    for chunk in raw.splitlines():
+        for part in chunk.split(","):
+            part = part.strip().strip("[]()（）'\"`").strip()
+            if part:
+                out.append(part)
+    return out
+
+
+def _clip_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
+
+def _format_index_ranges(indices: list[int]) -> str:
+    if not indices:
+        return ""
+    spans: list[str] = []
+    start = prev = indices[0]
+    for n in indices[1:]:
+        if n == prev + 1:
+            prev = n
+            continue
+        spans.append(str(start) if start == prev else f"{start}-{prev}")
+        start = prev = n
+    spans.append(str(start) if start == prev else f"{start}-{prev}")
+    return ",".join(spans)
+
+
+def read_beats(beat_ids: str = "", max_total: int = 20000) -> str:
+    """一次读取多张卡片的完整内容。命中多张卡时优先用本工具，不要逐张调用 read_beat。
+
+    Args:
+        beat_ids: 卡片 id 列表，用逗号或换行分隔，来自 search_beats / match_story_cards 的结果。
+        max_total: 本次返回的总字符预算，2000-60000；超出时停止并提示剩余卡片。
+    """
+    ids: list[str] = []
+    for item in _split_list_spec(beat_ids):
+        if item.lower().startswith("beat_id:"):
+            item = item.split(":", 1)[1].strip()
+        if item and item not in ids:
+            ids.append(item)
+    if not ids:
+        return "beat_ids 不能为空。请传入一个或多个卡片 id，例如 \"beat_xxx,beat_yyy\"。"
+    max_total = _clip_int(max_total, 20000, 2000, 60000)
+    blocks: list[str] = []
+    used = 0
+    remaining: list[str] = []
+    for pos, beat_id in enumerate(ids):
+        if used >= max_total:
+            remaining.extend(ids[pos:])
+            break
+        block = read_beat(beat_id)
+        if used and used + len(block) > max_total:
+            remaining.extend(ids[pos:])
+            break
+        if len(block) > max_total:
+            block = block[:max_total].rstrip() + f"\n\n…（内容过长已截断，原长 {len(block)} 字）"
+        blocks.append(block)
+        used += len(block)
+    lines = [f"批量读取 {len(blocks)}/{len(ids)} 张卡片："]
+    lines.append("\n\n---\n\n".join(blocks))
+    if remaining:
+        lines.append(
+            f"\n还有 {len(remaining)} 张卡片未读取（{', '.join(remaining)}）。"
+            f"继续用 read_beats(beat_ids=\"{','.join(remaining)}\")，或调大 max_total。"
+        )
     return "\n".join(lines)
 
 
@@ -261,6 +356,7 @@ def propose_edit(new_text: str, target: str = "auto", chapter: int = -1,
 
     当用户要求改写、润色、扩写、精简、调整节奏或重写对白时，调用本工具提交完整新文本，
     不要在对话里贴长正文。作者会逐段接受，未接受的段落保持原样。
+    只改作者点名的一章；一次要改多章时改用 propose_chapter_edits 一次批量提交。
 
     Args:
         new_text: 改写后的完整文本。target=selection 时是替换选中内容的完整新文本；target=chapter 时是该章的完整新文本（含章节标题行）；target=draft 时是全文改写后的完整文本。
@@ -364,6 +460,87 @@ def propose_edit(new_text: str, target: str = "auto", chapter: int = -1,
     return result
 
 
+def propose_chapter_edits(edits_json: str = "", note: str = "") -> str:
+    """一次提交一章或多章的定向改稿提案。作者点名一章或多章修改时优先使用本工具（多章只占一次工具调用）。
+
+    只提交作者要求修改的章节；严格按作者指令改，不擅自改动未点名章节、主线、人设或结局。
+    提交后必须在同一轮同步更新受影响的 记忆/ 文件。
+
+    Args:
+        edits_json: JSON 数组，每项为 {"chapter": 章节序号(从0开始), "new_text": 该章完整新文本(含标题行), "note": 可选说明}；也支持 {"0": "新文本", "2": "新文本"} 映射。
+        note: 默认改稿说明；条目自己的 note 优先。
+    """
+    ctx = current_context()
+    raw = (edits_json or "").strip()
+    if not raw:
+        return "edits_json 不能为空。示例：[{\"chapter\": 1, \"new_text\": \"第2章 标题\\n正文\"}]"
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        return (
+            f"edits_json 不是合法 JSON：{exc}。"
+            "示例：[{\"chapter\": 1, \"new_text\": \"第2章 标题\\n正文\", \"note\": \"按作者要求改结尾\"}]"
+        )
+    if isinstance(data, dict) and "edits" in data:
+        data = data["edits"]
+    items: list[Any]
+    if isinstance(data, dict):
+        items = []
+        for key, value in data.items():
+            if isinstance(value, dict):
+                item = dict(value)
+                item.setdefault("chapter", key)
+            else:
+                item = {"chapter": key, "new_text": value}
+            items.append(item)
+    elif isinstance(data, list):
+        items = data
+    else:
+        return "edits_json 必须是数组，或 {章节序号: 新文本} 对象。"
+    if not items:
+        return "edits_json 里没有改稿条目。"
+    entries = _chapter_entries(ctx)
+    if not entries:
+        return "编辑器里还没有可改的正文。"
+    results: list[str] = []
+    submitted = 0
+    seen: set[int] = set()
+    for pos, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            results.append(f"- 第 {pos} 项无效：必须是对象。")
+            continue
+        raw_ch = item.get("chapter", item.get("index", item.get("chapter_index")))
+        try:
+            idx = int(raw_ch)
+        except (TypeError, ValueError):
+            results.append(f"- 第 {pos} 项无效：chapter 必须是章节序号（从 0 开始）。")
+            continue
+        if idx in seen:
+            results.append(f"- 第 {pos} 项跳过：章节 {idx} 重复提交。")
+            continue
+        if not 0 <= idx < len(entries):
+            results.append(
+                f"- 第 {pos} 项跳过：章节序号 {idx} 超出范围（共 {len(entries)} 章，从 0 开始）。"
+            )
+            continue
+        new_text = item.get("new_text")
+        if not isinstance(new_text, str) or not new_text.strip():
+            results.append(f"- 第 {pos} 项跳过：new_text 不能为空。")
+            continue
+        item_note = str(item.get("note") or note or "").strip()
+        before = len(ctx.get("pending_edits") or [])
+        out = propose_edit(new_text, target="chapter", chapter=idx, note=item_note)
+        after = len(ctx.get("pending_edits") or [])
+        seen.add(idx)
+        if after > before:
+            submitted += 1
+        results.append(f"- [{idx}] {entries[idx]['title']}：{out}")
+    header = f"已提交 {submitted}/{len(items)} 章定向改稿。"
+    if submitted:
+        header += "作者会逐段确认；请确认同一轮已同步更新受影响的 记忆/ 文件（没有变化就明确说「记忆无需更新」）。"
+    return header + "\n" + "\n".join(results)
+
+
 def _chapter_file_paths(files: dict[str, str]) -> list[str]:
     paths = [p for p in files if p.startswith("章节/")]
     def order(path: str) -> tuple[int, int, str]:
@@ -371,6 +548,49 @@ def _chapter_file_paths(files: dict[str, str]) -> list[str]:
         num = workspace_module.chapter_number(title)
         return (1 if num is None else 0, num or 0, title)
     return sorted(paths, key=order)
+
+
+def _chapter_entries(ctx: dict[str, Any]) -> list[dict[str, str]]:
+    files = ctx.get("files") or {}
+    if files:
+        entries = []
+        for path in _chapter_file_paths(files):
+            title = path.split("/", 1)[1].rsplit(".md", 1)[0]
+            entries.append({"title": title, "path": path, "text": files[path]})
+        return entries
+    draft = ctx.get("draft") or ""
+    return [
+        {"title": ch["title"], "path": "", "text": draft[ch["start"]:ch["end"]]}
+        for ch in chapters_module.list_chapters(draft)
+    ]
+
+
+def _parse_chapter_indices(spec: str, total: int) -> tuple[list[int], list[str]]:
+    raw = str(spec or "").strip()
+    if raw.lower() in ("", "all", "*", "全部", "所有"):
+        return list(range(total)), []
+    indices: list[int] = []
+    bad: list[str] = []
+    for item in _split_list_spec(raw):
+        match = re.fullmatch(r"(\d+)\s*[-~–—]\s*(\d+)", item)
+        if match:
+            a, b = int(match.group(1)), int(match.group(2))
+            if a > b:
+                a, b = b, a
+            nums = range(a, b + 1)
+        elif re.fullmatch(r"\d+", item):
+            nums = [int(item)]
+        else:
+            if item not in bad:
+                bad.append(item)
+            continue
+        for n in nums:
+            if 0 <= n < total:
+                if n not in indices:
+                    indices.append(n)
+            elif item not in bad:
+                bad.append(item)
+    return indices, bad
 
 
 def _file_proposal(op: str, path: str, old: str, new: str, note: str) -> dict[str, Any]:
@@ -406,7 +626,7 @@ def _batch_proposal(changes: list[dict[str, Any]], note: str) -> dict[str, Any]:
 
 def _queue_edit(ctx: dict[str, Any], edit: dict[str, Any], scope: str) -> str:
     pending = ctx.setdefault("pending_edits", [])
-    if len(pending) >= 6:
+    if len(pending) >= 16:
         return "本轮已提交多处改动，请先等作者处理完再继续改稿。"
     pending.append(edit)
     op = edit.get("op") or "edit"
@@ -460,6 +680,8 @@ def list_chapters() -> str:
 def read_chapter(index: int = 0, start: int = 0, length: int = 8000) -> str:
     """读取某一章的完整正文（含标题行），改稿或续写前使用。
 
+    需要一次读多章时改用 read_chapters，不要逐章调用。
+
     Args:
         index: 章节序号，从 0 开始，来自 list_chapters。
         start: 章内起始字符位置，长章翻页时使用。
@@ -509,6 +731,79 @@ def read_chapter(index: int = 0, start: int = 0, length: int = 8000) -> str:
     if start + len(chunk) < len(block):
         footer = f"\n\n…本章还有 {len(block) - start - len(chunk)} 字，继续读取请用 start={start + len(chunk)}。"
     return header + "\n" + chunk + footer
+
+
+def read_chapters(indices: str = "", start: int = 0, length: int = 6000,
+                  max_total: int = 24000) -> str:
+    """一次读取多章完整正文（含标题行）。需要读 2 章及以上时优先用本工具，不要逐章调用 read_chapter，能显著减少工具调用轮次。
+
+    Args:
+        indices: 章节序号，支持 "0-2,5" 或 "0,1,2"；留空或 all 表示读取全部章节。
+        start: 每章起始字符位置，长章续读时使用。
+        length: 每章最多读取的字符数，1-12000。
+        max_total: 本次返回的总字符预算，2000-60000；超出时停止并提示剩余章节。
+    """
+    ctx = current_context()
+    entries = _chapter_entries(ctx)
+    if not entries:
+        return "编辑器里还没有正文。" if not ctx.get("files") else "工作区里还没有章节文件。"
+    total = len(entries)
+    idxs, bad = _parse_chapter_indices(indices, total)
+    if not idxs:
+        hint = f"无效或超出范围的序号：{'、'.join(bad[:6])}。" if bad else ""
+        return (
+            f"{hint}共 {total} 章，序号从 0 开始，例如 indices=\"0-2,5\"。"
+            "先用 list_chapters 确认章节序号。"
+        )
+    start = max(0, _clip_int(start, 0, 0, 10_000_000))
+    length = _clip_int(length, 6000, 1, 12000)
+    max_total = _clip_int(max_total, 24000, 2000, 60000)
+    blocks: list[str] = []
+    used = 0
+    remaining: list[int] = []
+    partial: list[int] = []
+    for pos, idx in enumerate(idxs):
+        budget = max_total - used
+        if budget <= 0:
+            remaining.extend(idxs[pos:])
+            break
+        entry = entries[idx]
+        text = entry["text"]
+        take = min(length, budget)
+        chunk = text[start:start + take]
+        path_part = f"（{entry['path']}）" if entry["path"] else ""
+        header = (
+            f"【[{idx}] {entry['title']}{path_part}】共 {len(text)} 字，"
+            f"本次读取 {start}-{start + len(chunk)} 字。"
+        )
+        body = chunk if chunk else "（起点超出本章长度或本章为空）"
+        footer = ""
+        if start + len(chunk) < len(text):
+            next_start = start + len(chunk)
+            partial.append(idx)
+            footer = (
+                f"\n\n…本章还有 {len(text) - next_start} 字，继续读取请用 "
+                f"read_chapters(indices=\"{idx}\", start={next_start})。"
+            )
+        block = header + "\n" + body + footer
+        blocks.append(block)
+        used += len(chunk)
+    head = [
+        f"批量读取 {len(blocks)}/{len(idxs)} 章（每章最多 {length} 字，本次总预算 {max_total} 字）："
+    ]
+    if bad:
+        head.append(f"已忽略无效或超出范围的序号：{'、'.join(bad[:6])}。")
+    tail: list[str] = []
+    if remaining:
+        tail.append(
+            f"还有 {len(remaining)} 章未读取（序号：{_format_index_ranges(remaining)}）。"
+            f"继续用 read_chapters(indices=\"{_format_index_ranges(remaining)}\") 分批读取。"
+        )
+    if partial:
+        tail.append("部分章节未读完，按各章末尾提示用 start 继续读取。")
+    return "\n".join(head) + "\n\n" + "\n\n---\n\n".join(blocks) + (
+        ("\n\n" + "\n".join(tail)) if tail else ""
+    )
 
 
 def add_chapter(title: str, content: str, after: int = -1) -> str:
@@ -620,6 +915,8 @@ def list_files() -> str:
 def read_file(path: str, start: int = 0, length: int = 8000) -> str:
     """读取工作区里的一个文件（章节 / 构思 / 记忆），长文件可分页。
 
+    需要一次读多个文件或整个目录时改用 read_files，不要逐个调用。
+
     Args:
         path: 相对路径，例如"章节/第3章 夜雨.md"、"记忆/人设状态.md"。
         start: 起始字符位置。
@@ -641,6 +938,91 @@ def read_file(path: str, start: int = 0, length: int = 8000) -> str:
     if start + len(chunk) < len(text):
         footer = f"\n\n…还有 {len(text) - start - len(chunk)} 字，继续读取请用 start={start + len(chunk)}。"
     return header + "\n" + chunk + footer
+
+
+def read_files(paths: str = "", start: int = 0, length: int = 6000,
+               max_total: int = 30000) -> str:
+    """一次读取多个工作区文件，或一次读取整个目录（如 构思/、记忆/）。需要读 2 个及以上文件时优先用本工具，不要逐个调用 read_file。
+
+    Args:
+        paths: 文件路径或目录名，多个用逗号或换行分隔，例如 "构思/作品大纲.md,记忆/人设状态.md" 或 "构思,记忆"。目录会自动展开其中的 md 文件。
+        start: 每个文件的起始字符位置，长文件续读时使用。
+        length: 每个文件最多读取的字符数，1-20000。
+        max_total: 本次返回的总字符预算，2000-60000；超出时停止并提示剩余文件。
+    """
+    files = current_context().get("files") or {}
+    if not files:
+        return "当前作品没有文件工作区（只有「我的作品」有）。"
+    tokens = _split_list_spec(paths)
+    if not tokens:
+        return "paths 不能为空。可传文件路径或目录名，例如 \"构思,记忆/人设状态.md\"。"
+    resolved: list[str] = []
+    seen: set[str] = set()
+    missing: list[str] = []
+    for token in tokens:
+        folder = token.strip("/") + "/"
+        children = [p for p in files if p.startswith(folder)]
+        if children:
+            ordered = _chapter_file_paths(files) if token.strip("/") == "章节" else sorted(children)
+            for path in ordered:
+                if path not in seen:
+                    seen.add(path)
+                    resolved.append(path)
+            continue
+        try:
+            rel = workspace_module.safe_rel(token)
+        except ValueError as exc:
+            missing.append(f"{token}（{exc}）")
+            continue
+        if rel in files:
+            if rel not in seen:
+                seen.add(rel)
+                resolved.append(rel)
+        else:
+            missing.append(token)
+    if not resolved:
+        return (
+            f"没有找到这些文件：{'、'.join(missing[:8])}。"
+            "先用 list_files 查看可用路径。"
+        )
+    start = max(0, _clip_int(start, 0, 0, 10_000_000))
+    length = _clip_int(length, 6000, 1, 20000)
+    max_total = _clip_int(max_total, 30000, 2000, 60000)
+    blocks: list[str] = []
+    used = 0
+    remaining: list[str] = []
+    for pos, rel in enumerate(resolved):
+        budget = max_total - used
+        if budget <= 0:
+            remaining.extend(resolved[pos:])
+            break
+        text = files[rel]
+        take = min(length, budget)
+        chunk = text[start:start + take]
+        header = f"【{rel}】共 {len(text)} 字，本次读取 {start}-{start + len(chunk)} 字。"
+        body = chunk if chunk else "（起点超出文件长度或文件为空）"
+        footer = ""
+        if start + len(chunk) < len(text):
+            next_start = start + len(chunk)
+            footer = (
+                f"\n\n…还有 {len(text) - next_start} 字，继续读取请用 "
+                f"read_files(paths=\"{rel}\", start={next_start})。"
+            )
+        blocks.append(header + "\n" + body + footer)
+        used += len(chunk)
+    lines = [f"批量读取 {len(blocks)}/{len(resolved)} 个文件（每个最多 {length} 字，本次总预算 {max_total} 字）："]
+    if missing:
+        lines.append(f"未找到：{'、'.join(missing[:8])}。")
+    lines.append("")
+    lines.append("\n\n---\n\n".join(blocks))
+    if remaining:
+        quoted = ",".join(remaining[:20])
+        more = f" 等 {len(remaining)} 个" if len(remaining) > 20 else ""
+        lines.append(
+            f"\n还有 {len(remaining)} 个文件未读取（{quoted}{more}）。"
+            f"继续用 read_files(paths=\"{quoted}\")，或调大 max_total。"
+        )
+    return "\n".join(lines)
 
 
 def write_file(path: str, content: str, note: str = "") -> str:
@@ -1064,6 +1446,98 @@ def editor_review(target: str = "auto", chapter: int = 0, text: str = "", focus:
     )
     report["scope"] = resolved.get("scope") or report.get("scope") or ""
     return review_module.format_review(report, guidance=True)
+
+
+def match_story_cards(query: str, limit: int = 4) -> str:
+    """核心创作流程第一步：先匹配故事卡。
+
+    规划卷纲/大纲、设计多章剧情、开书、卡文找剧情骨架时，先调用本工具匹配故事卡；
+    命中后用 read_beat 读完整故事卡（10+ 剧情点与原文引用），按「故事卡改编」保留
+    起承转合/情绪节拍/明暗双线/因果链，换掉人物、世界观和具体事件，改编成本书剧情；
+    改编方案确定后，再用 search_beats(kind="trope") 匹配桥段卡细化单章爽点。
+    适用性：故事卡=卷/多章/主线/开书/卡文；桥段卡=单章/单场景爽点；人设卡=人物设计。
+
+    Args:
+        query: 这本书想写的故事/桥段/冲突描述，例如"被退婚当天觉醒鉴宝系统""女主被家族赶出后三年归来"。
+        limit: 返回条数，1-8。
+    """
+    query = (query or "").strip()
+    if not query:
+        return "query 不能为空：请先用一句话描述想写的故事或剧情。"
+    ctx = current_context()
+    scope = ctx.get("kb_novel_ids") or None
+    limit = max(1, min(8, int(limit or 4)))
+    result = retrieve.search(
+        query, kind="story", precision=3, limit=limit, novel_ids=scope
+    )
+    if not result["results"]:
+        result = retrieve.search(
+            query, kind="story", precision=2, limit=limit, novel_ids=scope
+        )
+    if not result["results"]:
+        result = retrieve.search(
+            "", kind="story", precision=1, limit=min(3, limit), novel_ids=scope
+        )
+    ctx["last_refs"] = [
+        {
+            "id": b["id"],
+            "title": b["title"],
+            "type_name": b["type_name"],
+            "kind": b.get("kind", "story"),
+            "kind_name": b.get("kind_name", ""),
+            "novel_title": b.get("novel_title", ""),
+        }
+        for b in result["results"]
+    ]
+    if not result["results"]:
+        return (
+            "故事卡未命中。\n"
+            "可以换更贴近剧情的说法再匹配一次；仍未命中时，直接按「大纲规划」用本书设定搭主线/卷纲，"
+            "再用 search_beats(kind=\"trope\") 参考单章爽点。不要用桥段卡硬拼长篇。"
+        )
+    header = (
+        f"故事卡命中 {len(result['results'])} 条（{result['label']}）。\n"
+        "下一步：先用 read_beat 读完整故事卡（10+ 剧情点、原文引用、明暗线）；"
+        "再按「故事卡改编」把骨架改成本书剧情：保留起承转合、情绪节拍、因果链与明暗双线，"
+        "换掉人物、世界观、具体事件和冲突载体；改编方向确定后，再用 search_beats(kind=\"trope\") "
+        "匹配桥段卡，细化单章/场景的爽点与钩子。"
+    )
+    return header + "\n" + retrieve.format_cards(result["results"])
+
+
+def update_story_card(beat_id: str, changes_json: str) -> str:
+    """编辑一张故事卡：修改标题、故事梗概、目标、结局、剧情点、明暗线、影响、原文引用、标签或强度。
+
+    用户要求改某张故事卡时使用。改后至少保留 10 个剧情点；先用 read_beat 读当前完整内容，
+    只提交要改的字段（changes_json 是 JSON 对象）；改完告诉用户改了哪些地方。
+
+    Args:
+        beat_id: 故事卡 id，来自 search_beats / match_story_cards / read_beat。
+        changes_json: JSON 字符串，可包含：title、summary、goal、outcome、steps
+            （列表，每项含 phase/title/description/substeps）、lines（bright/dark）、
+            impact（characters/plot/world）、quotes（列表，每项含 chapter/text）、
+            tags、intensity、quality。
+    """
+    import json as _json
+
+    raw = (changes_json or "").strip()
+    if not raw:
+        return "changes_json 不能为空。"
+    try:
+        data = _json.loads(raw)
+    except ValueError as exc:
+        return f"changes_json 不是合法 JSON：{exc}"
+    if not isinstance(data, dict):
+        return "changes_json 必须是一个 JSON 对象。"
+    try:
+        card = cards_module.update_story_card_sync(beat_id, data)[0]
+    except (ValueError, FileNotFoundError) as exc:
+        return str(exc)
+    steps = (card.get("payload") or {}).get("steps") or []
+    return (
+        f"已更新故事卡「{card.get('title')}」（{len(steps)} 个剧情点，"
+        f"质量 {card.get('quality')}）。改动已生效，可用 read_beat 复查。"
+    )
 
 
 def web_search(query: str, limit: int = 5) -> str:
@@ -1494,15 +1968,16 @@ def kb_overview() -> str:
     return "\n".join(lines)
 
 
-KB_TOOLS = [search_beats, read_beat, kb_overview, list_beat_types]
+KB_TOOLS = [search_beats, read_beat, read_beats, kb_overview, list_beat_types]
 WRITING_TOOLS = [
-    analyze_draft, read_draft, list_chapters, read_chapter,
-    list_files, read_file, workspace_status, recall,
+    analyze_draft, read_draft, list_chapters, read_chapter, read_chapters,
+    list_files, read_file, read_files, workspace_status, recall,
     list_skills, read_skill, list_skill_resources, read_skill_resource, write_skill,
     list_roles, read_role, list_tool_defs, read_tool_def,
+    match_story_cards, update_story_card,
     search_book, consistency_check, web_search, plot_outline,
     story_pre_write, story_post_check, update_story_tracking, editor_review,
-    propose_edit, write_file, create_file, delete_file,
+    propose_edit, propose_chapter_edits, write_file, create_file, delete_file,
     add_chapter, delete_chapter, batch_replace, save_inspiration,
 ]
 
@@ -1521,11 +1996,13 @@ def _function_tool(fn, cfg=_UNSET):
     description = None
     if cfg and cfg.get("description") and not cfg.get("deleted"):
         description = cfg["description"]
-    readonly = {search_beats, read_beat, list_beat_types, analyze_draft,
-                read_draft, list_chapters, read_chapter, list_files, read_file,
+    readonly = {search_beats, read_beat, read_beats, list_beat_types, analyze_draft,
+                read_draft, list_chapters, read_chapter, read_chapters,
+                list_files, read_file, read_files,
                 workspace_status, recall, list_skills, read_skill,
                 list_skill_resources, read_skill_resource, web_search,
                 list_roles, read_role, list_tool_defs, read_tool_def,
+                match_story_cards,
                 search_book, consistency_check, plot_outline,
                 story_pre_write, story_post_check, editor_review, kb_overview}
     return FunctionTool(

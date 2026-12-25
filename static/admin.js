@@ -710,11 +710,15 @@
     }
     const disabled = providerKey === 'mock';
     [baseEl, modelEl, keyEl].forEach((el) => { el.disabled = disabled; });
+    const presetHasKey = providerKey === 'mock'
+      ? false
+      : (preset.has_key || (modelData && modelData.provider === providerKey && modelData.has_api_key));
+    const keyName = preset.env_key || 'API Key';
     keyEl.placeholder = disabled
       ? '强制离线模式不需要 Key'
-      : (modelData && modelData.has_api_key
-        ? `当前：${modelData.api_key_hint || '已配置'} · 留空保持不变`
-        : '填写 API Key');
+      : (presetHasKey
+        ? `已配置 ${keyName} · 留空保持不变`
+        : `填写 API Key${preset.env_key ? `（将写入 .env 的 ${preset.env_key}）` : ''}`);
   }
 
   async function loadModelConfig() {
@@ -735,7 +739,7 @@
       $('#model-api-key').value = '';
       fillModelPreset(select.value, !data.enabled);
       const sourceLabel = {
-        settings: '后台配置', env: '环境变量', mock: '强制离线', local: '未配置（本地演示引擎）',
+        env: '.env / 环境变量', mock: '强制离线', local: '未配置（本地演示引擎）',
       }[data.source] || data.source || '未知';
       const active = data.enabled
         ? `${data.provider_label} · ${data.model}（来源：${sourceLabel}）`
@@ -745,7 +749,7 @@
         ? `已读取配置来源：${data.env_files.join('、')}。`
         : '未读取到 .env。';
       $('#model-note').textContent =
-        `也可以在项目根目录 .env 配置 NOVELBUDDY_API_KEY / NOVELBUDDY_BASE_URL / NOVELBUDDY_MODEL，或使用 DEEPSEEK_API_KEY 等服务商环境变量。${envText} 后台保存的配置优先于环境变量；点「清除后台配置」可恢复跟随 .env。`;
+        `页面保存会直接写入项目根目录 .env（环境变量与密钥统一收口）：NOVELBUDDY_PROVIDER / NOVELBUDDY_BASE_URL / NOVELBUDDY_MODEL / NOVELBUDDY_TEMPERATURE，Key 写入对应服务商变量（如 GEMINI_API_KEY、DEEPSEEK_API_KEY；自定义端点写 NOVELBUDDY_API_KEY）。${envText} 点「清除页面选择」会移除 NOVELBUDDY_PROVIDER，按 .env 现有配置自动识别。深度模式依赖模型支持工具调用（function calling）；如果所选模型或网关不支持 tools（部分 Gemini 模型会忽略 tools 参数），深度模式只能聊天，无法检索知识库、读取故事卡或提交改稿，请换用支持工具调用的模型。`;
       setModelStatus(data.enabled ? '模型已启用' : '当前未启用模型', data.enabled ? 'ok' : '');
     } catch (err) {
       setModelStatus(`加载模型配置失败：${err.message}`, 'err');
@@ -812,13 +816,13 @@
   }
 
   async function clearModelConfig() {
-    if (!window.confirm('确定清除后台保存的模型配置，并改为跟随 .env / 环境变量吗？')) return;
+    if (!window.confirm('确定清除页面保存的模型选择（移除 .env 中的 NOVELBUDDY_PROVIDER），改为按 .env 自动识别吗？')) return;
     const btn = $('#model-clear');
     btn.disabled = true;
     try {
       await api('/api/admin/model', { method: 'DELETE' });
       await loadModelConfig();
-      setModelStatus('已清除后台模型配置，当前跟随环境变量', 'ok');
+      setModelStatus('已清除页面选择，当前按 .env 自动识别', 'ok');
     } catch (err) {
       setModelStatus(`清除失败：${err.message}`, 'err');
     } finally {

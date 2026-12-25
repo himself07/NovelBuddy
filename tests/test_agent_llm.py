@@ -142,7 +142,8 @@ def test_embedding_provider_is_independent_from_chat(monkeypatch):
         "NOVELBUDDY_PROVIDER", "NOVELBUDDY_API_KEY", "NOVELBUDDY_BASE_URL",
         "NOVELBUDDY_MODEL", "NOVELBUDDY_EMBED_MODEL", "NOVELBUDDY_EMBED_BASE_URL",
         "NOVELBUDDY_EMBED_API_KEY", "ZHIPUAI_API_KEY", "GLM_API_KEY",
-        "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY",
+        "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "GEMINI_BASE_URL", "GEMINI_MODEL",
+        "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY",
         "OPENAI_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -166,7 +167,8 @@ def test_glm_key_alias_is_detected(monkeypatch):
     for key in (
         "NOVELBUDDY_PROVIDER", "NOVELBUDDY_API_KEY", "NOVELBUDDY_BASE_URL",
         "NOVELBUDDY_MODEL", "NOVELBUDDY_EMBED_MODEL",
-        "ZHIPUAI_API_KEY", "GLM_API_KEY", "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY",
+        "ZHIPUAI_API_KEY", "GLM_API_KEY", "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY", "GEMINI_BASE_URL", "GEMINI_MODEL", "DASHSCOPE_API_KEY",
         "MOONSHOT_API_KEY", "OPENAI_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -188,3 +190,44 @@ def test_context_block_mentions_selected_kb_books():
     })
     assert "测试参考书" in block
     assert "限定" in block
+
+
+def test_context_block_includes_target_chapters_and_instruction_scope():
+    block = agent._context_block({
+        "mode": "fast",
+        "target_chapters": [
+            {"index": 1, "title": "第2章 夜雨", "path": "章节/第2章 夜雨.md", "word_count": 2100},
+            {"index": 2, "title": "第3章 归来", "path": "章节/第3章 归来.md", "word_count": 1900},
+        ],
+    })
+    assert "定向修改目标章节" in block
+    assert "[1] 第2章 夜雨" in block and "章节/第2章 夜雨.md" in block
+    assert "只改这些章节" in block
+    assert "同步更新受影响的 记忆/ 文件" in block
+
+
+def test_local_targeted_chapter_edit_only_touches_requested_chapter():
+    files = {
+        "章节/第1章 甲.md": "第1章 甲\n未缩进甲",
+        "章节/第2章 乙.md": "第2章 乙\n未缩进乙",
+        "记忆/人设状态.md": "主角：林砚",
+    }
+    events = []
+
+    async def collect():
+        async for ev in agent.stream_chat("fast", "帮我改第2章，只改这一章", [], {
+            "files": files,
+            "draft": files["章节/第1章 甲.md"],
+            "target_chapters": [{"index": 0, "title": "第1章 甲", "path": "章节/第1章 甲.md"}],
+        }):
+            events.append(ev)
+
+    asyncio.run(collect())
+    edits = [e["edit"] for e in events if e.get("type") == "edit"]
+    assert len(edits) == 1
+    assert edits[0]["target"] == "chapter"
+    assert edits[0]["chapter_index"] == 1
+    assert edits[0]["path"] == "章节/第2章 乙.md"
+    assert "第1章 甲" not in edits[0]["new_text"]
+    text = "".join(e.get("text", "") for e in events if e.get("type") == "delta")
+    assert "定向修改" in text

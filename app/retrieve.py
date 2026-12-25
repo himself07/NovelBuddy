@@ -349,10 +349,17 @@ def _format_card(b: dict[str, Any], index: int, *, with_excerpt: bool = True) ->
     lines = [head]
     if kind == "story":
         lines.append(f"   故事梗概：{b['summary']}")
-        for si, step in enumerate(payload.get("steps") or [], 1):
-            lines.append(f"   剧情{si}·{step.get('title','')}：{step.get('description','')}")
+        if payload.get("goal"):
+            lines.append(f"   主角目标：{payload['goal']}")
+        steps = payload.get("steps") or []
+        lines.append(f"   剧情点（{len(steps)} 点）：")
+        for si, step in enumerate(steps, 1):
+            phase = f"[{step.get('phase')}]" if step.get("phase") else ""
+            lines.append(f"     {si}. {phase}{step.get('title','')}：{step.get('description','')}")
             for sub in step.get("substeps") or []:
-                lines.append(f"      - {sub}")
+                lines.append(f"        - {sub}")
+        if payload.get("outcome"):
+            lines.append(f"   最终结局：{payload['outcome']}")
         lines_obj = payload.get("lines") or {}
         if lines_obj.get("bright") or lines_obj.get("dark"):
             lines.append(f"   明线：{lines_obj.get('bright','')}")
@@ -361,6 +368,15 @@ def _format_card(b: dict[str, Any], index: int, *, with_excerpt: bool = True) ->
         for label, key in (("角色影响", "characters"), ("剧情影响", "plot"), ("格局影响", "world")):
             if impact.get(key):
                 lines.append(f"   {label}：{impact[key]}")
+        quotes = payload.get("quotes") or []
+        if with_excerpt and quotes:
+            lines.append("   原文引用：")
+            for q in quotes[:4]:
+                if isinstance(q, dict):
+                    ch = f"（{q.get('chapter')}）" if q.get("chapter") else ""
+                    lines.append(f"     「{truncate(str(q.get('text') or ''), 100)}」{ch}")
+                elif q:
+                    lines.append(f"     「{truncate(str(q), 100)}」")
     elif kind == "character":
         lines.append(f"   一句话：{b['summary']}")
         if payload.get("contrast"):

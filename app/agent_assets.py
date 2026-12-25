@@ -33,8 +33,8 @@ description: 做全书主线、卷纲、章纲、伏笔总表与爽点节奏，�
 stage: 规划
 order: 1
 enabled: true
-tools: list_files, read_file, write_file, create_file, workspace_status, plot_outline, recall, search_book, search_beats, read_beat, story_pre_write, update_story_tracking
-skills: 大纲规划, 开篇钩子, 爽点设计, 写作工程, 设定采集
+tools: list_files, read_file, read_files, write_file, create_file, workspace_status, plot_outline, recall, search_book, match_story_cards, search_beats, read_beat, read_beats, update_story_card, story_pre_write, update_story_tracking
+skills: 故事卡改编, 大纲规划, 开篇钩子, 爽点设计, 写作工程, 设定采集
 ---
 
 # 大纲架构师
@@ -66,8 +66,8 @@ description: 按细纲写章、续写与改稿，守住人物声音、节奏与�
 stage: 写作
 order: 2
 enabled: true
-tools: read_chapter, list_chapters, list_files, read_file, read_draft, recall, search_book, story_pre_write, story_post_check, update_story_tracking, propose_edit, add_chapter, delete_chapter, write_file, batch_replace, analyze_draft
-skills: 章节创作流程, 文风与台词, 去AI味, 写作工程
+tools: read_chapter, read_chapters, list_chapters, list_files, read_file, read_files, read_draft, recall, search_book, match_story_cards, search_beats, read_beat, read_beats, story_pre_write, story_post_check, update_story_tracking, propose_edit, propose_chapter_edits, add_chapter, delete_chapter, write_file, batch_replace, analyze_draft
+skills: 故事卡改编, 章节创作流程, 文风与台词, 去AI味, 写作工程
 ---
 
 # 正文写手
@@ -81,7 +81,7 @@ skills: 章节创作流程, 文风与台词, 去AI味, 写作工程
 1. 写前调用 `story_pre_write`；阻断则停笔并向作者说明缺什么。
 2. 读当前章细纲、上一章结尾、出场人物状态、未回收伏笔与本书规则。
 3. 写正文：一章至少一次可感知兑现，章尾留有效钩子；不把大纲词写进正文。
-4. 改稿用 `propose_edit`；新增/删除章节用 `add_chapter`/`delete_chapter`。
+4. 改稿用 `propose_edit`，一次改多章用 `propose_chapter_edits`；只改作者点名的章节，严格按作者指令改；新增/删除章节用 `add_chapter`/`delete_chapter`。
 5. 写后调用 `story_post_check`，再 `update_story_tracking` 更新追踪并同步记忆文件。
 
 ## 输入与输出
@@ -100,7 +100,7 @@ description: 专业审稿编辑：审阅中间成果与最终正文，给出有�
 stage: 审稿
 order: 3
 enabled: true
-tools: read_draft, list_chapters, read_chapter, list_files, read_file, recall, search_book, analyze_draft, consistency_check, story_post_check, story_pre_write, editor_review, list_roles, read_role, list_skills, read_skill
+tools: read_draft, list_chapters, read_chapter, read_chapters, list_files, read_file, read_files, recall, search_book, analyze_draft, consistency_check, story_post_check, story_pre_write, editor_review, list_roles, read_role, list_skills, read_skill
 skills: 审稿诊断, 连贯性体检, 去AI味, 文风与台词, 开篇钩子, 写作工程
 ---
 
@@ -159,7 +159,7 @@ description: 写后检查、跨章核对、视角越权与数字核对，输出�
 stage: 检查
 order: 4
 enabled: true
-tools: read_chapter, list_chapters, read_file, list_files, search_book, recall, consistency_check, story_post_check, analyze_draft, propose_edit
+tools: read_chapter, read_chapters, list_chapters, read_file, read_files, list_files, search_book, recall, consistency_check, story_post_check, analyze_draft, propose_edit, propose_chapter_edits
 skills: 连贯性体检, 审稿诊断, 写作工程
 ---
 
@@ -186,7 +186,7 @@ description: 设计角色档案、语言指纹、行为逻辑与成长弧光，�
 stage: 设定
 order: 5
 enabled: true
-tools: list_files, read_file, write_file, create_file, recall, search_book, workspace_status, analyze_draft
+tools: list_files, read_file, read_files, write_file, create_file, recall, search_book, workspace_status, analyze_draft
 skills: 设定采集, 构思初始化, 记忆初始化, 文风与台词, 爽点设计
 ---
 
@@ -218,7 +218,7 @@ description: 核对时间、距离、物价、资源、战力与机构逻辑，�
 stage: 设定
 order: 6
 enabled: true
-tools: list_files, read_file, recall, search_book, web_search, read_file
+tools: list_files, read_file, read_files, recall, search_book, web_search
 skills: 设定采集, 连续性体检, 写作工程
 ---
 
@@ -245,7 +245,7 @@ description: 查找角色、伏笔、道具与事件出处，核对前文证据�
 stage: 检索
 order: 7
 enabled: true
-tools: list_chapters, read_chapter, list_files, read_file, recall, search_book
+tools: list_chapters, read_chapter, read_chapters, list_files, read_file, read_files, recall, search_book
 skills: 写作工程, 连续性维护
 ---
 
@@ -270,8 +270,8 @@ description: 拆解参考作品的黄金三章、爽点、故事弧、人设与�
 stage: 拆解
 order: 8
 enabled: true
-tools: search_beats, read_beat, kb_overview, list_beat_types, list_skills, read_skill, list_skill_resources, read_skill_resource
-skills: 拆文拆书, 爽点设计, 开篇钩子, 文风与台词
+tools: search_beats, read_beat, read_beats, update_story_card, kb_overview, list_beat_types, list_skills, read_skill, list_skill_resources, read_skill_resource
+skills: 故事卡改编, 拆文拆书, 爽点设计, 开篇钩子, 文风与台词
 ---
 
 # 拆书抽取员

@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from . import agent, db, editops, extract, llm, retrieve, seed
 from . import agent_assets
+from . import cards as cards_module
 from . import chapters as chapters_module
 from . import extract_state
 from . import lint as lint_module
@@ -205,6 +206,20 @@ class StoryTrackingRequest(BaseModel):
     chapter: int = 1
     summary: str = ""
     changes: dict[str, Any] = {}
+
+
+class BeatUpdateRequest(BaseModel):
+    title: str | None = None
+    summary: str | None = None
+    goal: str | None = None
+    outcome: str | None = None
+    steps: list[dict[str, Any]] | None = None
+    lines: dict[str, Any] | None = None
+    impact: dict[str, Any] | None = None
+    quotes: list[Any] | None = None
+    tags: list[str] | str | None = None
+    intensity: int | None = None
+    quality: float | None = None
 
 
 # --------------------------------------------------------------------------
@@ -1739,6 +1754,18 @@ async def get_beat(beat_id: str):
     return beat
 
 
+@app.put("/api/beats/{beat_id}")
+@app.patch("/api/beats/{beat_id}")
+async def update_beat(beat_id: str, payload: BeatUpdateRequest):
+    data = payload.model_dump(exclude_unset=True)
+    try:
+        return await cards_module.update_story_card(beat_id, data)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @app.get("/api/novels/{novel_id}/beats")
 async def novel_beats(novel_id: str, kind: str = "", limit: int = 200):
     conds = ["b.novel_id=?"]
@@ -1823,7 +1850,8 @@ def load_session_history(
     novel_id: str = "",
     mode: str = "",
     limit: int = 24,
-) -> list[dict[str, str]]:
+    include_meta: bool = False,
+) -> list[dict[str, Any]]:
     """Load persisted conversation turns for one session (mode-aware, chronological)."""
     if not session_id:
         return []
@@ -1835,7 +1863,7 @@ def load_session_history(
             " ORDER BY id DESC LIMIT ?",
             (session_id, novel_id, novel_id, max(limit * 8, 400)),
         ).fetchall()
-    out: list[dict[str, str]] = []
+    out: list[dict[str, Any]] = []
     for row in reversed(rows):
         meta = _chat_meta(row["meta"])
         row_mode = str(meta.get("mode") or "")
@@ -1844,8 +1872,18 @@ def load_session_history(
         role = str(row["role"] or "")
         content = str(row["content"] or "").strip()
         if role in ("user", "assistant") and content:
-            out.append({"role": role, "content": content})
+            item: dict[str, Any] = {"role": role, "content": content}
+            if include_meta:
+                item["meta"] = meta
+            out.append(item)
     return out[-limit:]
+
+
+def _short_session_text(text: str, limit: int) -> str:
+    value = " ".join(str(text or "").split())
+    if len(value) <= limit:
+        return value
+    return value[: max(0, limit - 1)] + "…"
 
 
 def _clean_history(items: Any) -> list[dict[str, str]]:
@@ -1899,6 +1937,52 @@ def merge_chat_history(
     return merged[-max(1, limit):]
 
 
+@app.get("/api/sessions")
+async def sessions(novel_id: str = "", limit: int = 80):
+    """List conversation sessions for a novel, grouped by session and mode."""
+    if not novel_id:
+        return []
+    limit = max(1, min(200, int(limit or 80)))
+    with db.db() as conn:
+        rows = conn.execute(
+            "SELECT id, session_id, role, content, meta, created_at FROM chat_messages"
+            " WHERE novel_id=? ORDER BY id ASC",
+            (novel_id,),
+        ).fetchall()
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        meta = _chat_meta(row["meta"])
+        mode = str(meta.get("mode") or "fast")
+        key = (str(row["session_id"] or ""), mode)
+        entry = grouped.get(key)
+        if entry is None:
+            entry = {
+                "id": key[0],
+                "mode": mode,
+                "title": "",
+                "preview": "",
+                "updated_at": str(row["created_at"] or ""),
+                "message_count": 0,
+                "_last_id": 0,
+            }
+            grouped[key] = entry
+        role = str(row["role"] or "")
+        content = str(row["content"] or "").strip()
+        if role == "user" and content and not entry["title"]:
+            entry["title"] = _short_session_text(content, 36)
+        if content:
+            entry["preview"] = _short_session_text(content, 72)
+        entry["updated_at"] = str(row["created_at"] or entry["updated_at"])
+        entry["message_count"] += 1
+        entry["_last_id"] = int(row["id"] or 0)
+    items = sorted(grouped.values(), key=lambda x: x["_last_id"], reverse=True)
+    for item in items:
+        item.pop("_last_id", None)
+        if not item["title"]:
+            item["title"] = "新会话"
+    return items[:limit]
+
+
 @app.get("/api/history")
 async def history(
     session_id: str = "default",
@@ -1906,7 +1990,9 @@ async def history(
     mode: str = "",
     limit: int = 40,
 ):
-    return load_session_history(session_id, novel_id, mode, limit)
+    return load_session_history(
+        session_id, novel_id, mode, limit, include_meta=True
+    )
 
 
 @app.delete("/api/history")
@@ -1992,6 +2078,41 @@ async def chat(req: ChatRequest):
             kb_ids = [i for i in wanted_ids if i in found]
             kb_titles = [found[i] for i in kb_ids]
 
+    target_chapters: list[dict[str, Any]] = []
+    if req.context_chapters:
+        wanted = []
+        for raw in req.context_chapters:
+            try:
+                idx = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if idx >= 0 and idx not in wanted:
+                wanted.append(idx)
+        wanted = wanted[:5]
+        if files:
+            for row in workspace_module.list_chapters(req.novel_id or ""):
+                if row["index"] in wanted:
+                    target_chapters.append({
+                        "index": row["index"],
+                        "title": row["title"],
+                        "path": row.get("path") or "",
+                        "word_count": row.get("word_count") or 0,
+                    })
+        else:
+            chapters = chapters_module.list_chapters(all_text)
+            for idx in wanted:
+                if 0 <= idx < len(chapters):
+                    ch = chapters[idx]
+                    target_chapters.append({
+                        "index": idx,
+                        "title": ch["title"],
+                        "path": "",
+                        "word_count": ch["word_count"],
+                    })
+
+    picked_chapters = chapters_module.pick_chapters(
+        all_text, req.context_chapters
+    )
     context = {
         "novel_title": novel_title,
         "draft": draft_text,
@@ -2000,9 +2121,8 @@ async def chat(req: ChatRequest):
         "selection": req.selection or "",
         "selection_start": req.selection_start,
         "selection_end": req.selection_end,
-        "picked_chapters": chapters_module.pick_chapters(
-            all_text, req.context_chapters
-        ),
+        "picked_chapters": picked_chapters,
+        "target_chapters": target_chapters,
         "mentions": mentions_module.resolve(all_text, req.mentions, message),
         "rules": novel_rules,
         "novel_id": req.novel_id,
@@ -2011,8 +2131,17 @@ async def chat(req: ChatRequest):
     }
 
     if files:
+        memory_path = path
+        target_paths = [ch.get("path") for ch in target_chapters if ch.get("path")]
+        if target_paths and path not in target_paths:
+            memory_path = target_paths[0]
+        memory_query = " ".join(
+            [message]
+            + [str(ch.get("title") or "") for ch in target_chapters]
+            + [str(ch.get("content") or "")[:300] for ch in picked_chapters]
+        )
         built = memory_index.build_novel_context(
-            files, path, message, req.selection or ""
+            files, memory_path, memory_query, req.selection or ""
         )
         context.update({
             "planning": built["planning"],
@@ -2054,27 +2183,54 @@ async def chat(req: ChatRequest):
 
     async def gen():
         full = []
+        tool_events: list[dict[str, Any]] = []
+        refs_payload: list[dict[str, Any]] = []
+        edit_payloads: list[dict[str, Any]] = []
         try:
             async for ev in agent.stream_chat(req.mode, message, session_history, context):
-                if ev.get("type") == "delta":
+                ev_type = ev.get("type")
+                if ev_type == "delta":
                     full.append(ev.get("text", ""))
+                elif ev_type == "tool":
+                    if ev.get("state") == "start":
+                        tool_events.append({"name": ev.get("name", ""), "done": False})
+                    else:
+                        for item in reversed(tool_events):
+                            if not item.get("done"):
+                                item["done"] = True
+                                break
+                elif ev_type == "refs":
+                    refs_payload = ev.get("refs") or []
+                elif ev_type == "edit":
+                    if ev.get("edit"):
+                        edit_payloads.append(ev["edit"])
                 yield sse(ev)
         except Exception as exc:
             yield sse({"type": "error", "text": f"生成失败：{exc}"})
         finally:
             answer = "".join(full).strip()
-            meta_json = json.dumps({"mode": req.mode}, ensure_ascii=False)
+            if not answer and edit_payloads:
+                answer = "（已提交改稿，等待确认）"
+            user_meta_json = json.dumps({"mode": req.mode}, ensure_ascii=False)
+            assistant_meta: dict[str, Any] = {"mode": req.mode}
+            if tool_events:
+                assistant_meta["tools"] = tool_events
+            if refs_payload:
+                assistant_meta["refs"] = refs_payload
+            if edit_payloads:
+                assistant_meta["edits"] = edit_payloads
+            assistant_meta_json = json.dumps(assistant_meta, ensure_ascii=False)
             with db.db() as conn:
                 conn.execute(
                     "INSERT INTO chat_messages(session_id, novel_id, role, content, meta, created_at)"
                     " VALUES (?,?,?,?,?,?)",
-                    (req.session_id, req.novel_id, "user", message, meta_json, db.now()),
+                    (req.session_id, req.novel_id, "user", message, user_meta_json, db.now()),
                 )
                 if answer:
                     conn.execute(
                         "INSERT INTO chat_messages(session_id, novel_id, role, content, meta, created_at)"
                         " VALUES (?,?,?,?,?,?)",
-                        (req.session_id, req.novel_id, "assistant", answer, meta_json, db.now()),
+                        (req.session_id, req.novel_id, "assistant", answer, assistant_meta_json, db.now()),
                     )
 
     return StreamingResponse(

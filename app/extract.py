@@ -25,6 +25,7 @@ except Exception:  # pragma: no cover - optional dependency
     pseg = None
     _HAS_POSSEG = False
 
+from . import cards as cards_module
 from . import db, embedding, extract_state, llm, usage
 from .taxonomy import (
     BEAT_TYPES,
@@ -772,6 +773,8 @@ def _card_search_text(beat: dict[str, Any], kind: str) -> str:
         card_kind_name(kind),
     ]
     if kind == "story":
+        parts.append(str(payload.get("goal") or ""))
+        parts.append(str(payload.get("outcome") or ""))
         for step in payload.get("steps") or []:
             parts.append(str(step.get("title") or ""))
             parts.append(str(step.get("description") or ""))
@@ -780,6 +783,8 @@ def _card_search_text(beat: dict[str, Any], kind: str) -> str:
         parts.extend(str(v) for v in lines.values())
         impact = payload.get("impact") or {}
         parts.extend(str(v) for v in impact.values())
+        for quote in cards_module.normalize_quotes(payload.get("quotes")):
+            parts.append(quote["text"])
     elif kind == "character":
         parts.extend(str(t) for t in payload.get("traits") or [])
         for key in ("contrast", "wants", "avoids", "flaws", "speech", "action", "usage"):
@@ -997,7 +1002,10 @@ def _arc_cards(arc: list[dict[str, Any]], cards: list[dict[str, Any]]) -> list[d
 # --------------------------------------------------------------------------
 
 STORY_SYSTEM = (
-    "你是资深网文结构编辑，擅长把多章剧情压缩成可复用的故事卡。"
+    "你是资深网文结构编辑，擅长把多章剧情写成可复用、可读的故事卡。"
+    "故事卡必须用网文作者一听就懂的大白话讲清剧情：谁想要什么、谁挡路、"
+    "怎么冲突升级、怎么翻盘、最后得到/失去什么。必须给出至少 10 个按顺序排列的"
+    "剧情点、2–4 句原文短摘录和完整结局。不要写提纲式名词堆砌，不要写镜头语言。"
     "你只输出严格合法的 JSON，不输出解释。"
 )
 
@@ -1018,7 +1026,7 @@ def _default_phase(index: int, total: int) -> str:
     return "承"
 
 
-def _chapter_digest(arc: list[dict[str, Any]], cards: list[dict[str, Any]], limit: int = 9000) -> str:
+def _chapter_digest(arc: list[dict[str, Any]], cards: list[dict[str, Any]], limit: int = 16000) -> str:
     by_ch: dict[str, list[dict[str, Any]]] = {}
     for c in cards:
         by_ch.setdefault(c["chapter_id"], []).append(c)
@@ -1026,19 +1034,122 @@ def _chapter_digest(arc: list[dict[str, Any]], cards: list[dict[str, Any]], limi
     used = 0
     for ch in arc:
         lines = [f"【{ch['title']}】"]
-        heads = sorted(by_ch.get(ch["id"], []), key=lambda x: x["position"])[:3]
+        heads = sorted(by_ch.get(ch["id"], []), key=lambda x: x["position"])[:4]
         for c in heads:
-            lines.append(f"- {type_name(c['type'])}：{c['title']}｜{truncate(c['summary'], 90)}")
-        if not heads:
-            lines.append("  " + truncate(re.sub(r"\s+", " ", ch["content"]), 160))
-        else:
-            lines.append("  " + truncate(re.sub(r"\s+", " ", ch["content"]), 220))
+            lines.append(
+                f"- {type_name(c['type'])}：{c['title']}｜{truncate(c['summary'], 110)}"
+                f"｜原文：{truncate(c.get('excerpt') or '', 120)}"
+            )
+        lines.append("  原文：" + truncate(re.sub(r"\s+", " ", ch["content"]), 650))
         block = "\n".join(lines)
         if used + len(block) > limit:
             break
         blocks.append(block)
         used += len(block)
     return "\n\n".join(blocks)
+
+
+_QUOTE_CUES = (
+    "冷笑", "讥", "嘲", "羞辱", "退婚", "跪", "震惊", "死寂", "怒吼",
+    "咬牙", "废物", "滚", "求饶", "脸色", "凭什么", "不敢", "怒极",
+    "一巴掌", "耳光", "鲜血", "杀", "退下", "认输", "不可能", "住手",
+)
+
+
+def _auto_quotes(arc: list[dict[str, Any]], limit: int = 4) -> list[dict[str, str]]:
+    """Pick short verbatim sentences from the arc when the model gives none."""
+    candidates: list[tuple[int, int, str, str]] = []
+    for order, ch in enumerate(arc):
+        content = re.sub(r"\s+", " ", ch.get("content") or "")
+        title = str(ch.get("title") or "")
+        for sentence in split_sentences(content):
+            s = sentence.strip().strip("“”\"「」『』 ")
+            if not (12 <= len(s) <= 90):
+                continue
+            score = sum(1 for cue in _QUOTE_CUES if cue in s)
+            score += 2 if ("“" in sentence or "「" in sentence) else 0
+            if score <= 0:
+                continue
+            candidates.append((score, order, title, s))
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for _score, _order, title, sentence in candidates:
+        if sentence in seen:
+            continue
+        seen.add(sentence)
+        entry = {"text": truncate(sentence, 160)}
+        if title:
+            entry["chapter"] = truncate(title, 60)
+        out.append(entry)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _auto_quotes_from_digest(digest: str, limit: int = 4) -> list[dict[str, str]]:
+    """Fallback quote picker for review when only the digest text is available."""
+    candidates: list[tuple[int, int, str, str]] = []
+    current_title = ""
+    order = 0
+    for raw_line in (digest or "").splitlines():
+        line = raw_line.strip()
+        m = re.match(r"^【(.+?)】$", line)
+        if m:
+            current_title = m.group(1)
+            continue
+        if "原文：" in line:
+            line = line.split("原文：", 1)[1]
+        for sentence in split_sentences(line):
+            s = sentence.strip().strip("“”\"「」『』 ")
+            if not (12 <= len(s) <= 90):
+                continue
+            score = sum(1 for cue in _QUOTE_CUES if cue in s)
+            score += 2 if ("“" in sentence or "「" in sentence) else 0
+            if score <= 0:
+                continue
+            order += 1
+            candidates.append((score, order, current_title, s))
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for _score, _order, title, sentence in candidates:
+        if sentence in seen:
+            continue
+        seen.add(sentence)
+        entry = {"text": truncate(sentence, 160)}
+        if title:
+            entry["chapter"] = truncate(title, 60)
+        out.append(entry)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _validate_story_quotes(raw: Any, arc: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Keep only quotes that really appear in the source chapters; fall back to auto picks."""
+    quotes = cards_module.normalize_quotes(raw)
+    source = "".join(str(ch.get("content") or "") for ch in arc)
+    source_norm = re.sub(r"\s+", "", source)
+    verified: list[dict[str, str]] = []
+    for quote in quotes:
+        norm = re.sub(r"\s+", "", quote["text"]).replace("…", "")
+        if not source_norm or (norm and norm in source_norm):
+            verified.append(quote)
+        if len(verified) >= 4:
+            break
+    if verified:
+        # Fill chapter names from the matching source chapter when missing.
+        for quote in verified:
+            if quote.get("chapter"):
+                continue
+            norm = re.sub(r"\s+", "", quote["text"])
+            for ch in arc:
+                if norm in re.sub(r"\s+", "", str(ch.get("content") or "")):
+                    quote["chapter"] = truncate(str(ch.get("title") or ""), 60)
+                    break
+        return verified
+    return _auto_quotes(arc)
 
 
 async def llm_story_card(
@@ -1064,40 +1175,47 @@ async def llm_story_card(
             {"role": "system", "content": STORY_SYSTEM},
             {"role": "user", "content": f"""把《{novel_title}》的这段剧情（{arc_title}）写成一张“故事卡”。
 
-角色映射（正文一律用角色代称，不得出现真实人名）：
+角色映射（故事卡正文一律用角色代称，不得出现真实人名）：
 {mapping}
 
-故事卡不是章节摘要，也不是桥段合集。它必须是一条**完整、可读的叙事弧**：
-1. 起承转合齐全：起（主角的处境与目标）→ 承（局势发展与压力升级）→ 转（危机、误判或底牌反转）→ 合（最终结果：得到/失去什么，关系、地位、事业或悬念发生了什么不可逆变化）。至少 4 个步骤。
-2. 合必须落地：不能把“决心离开”“决定分手”“正面相遇”“攥紧裙摆强撑”“得知真相”当成结局；这些是转折或悬念。合要写清最终发生了什么、主角最后处于什么新状态。
-3. 因果可读：summary 要让人不看正文也知道发生了什么故事，按“起因 → 目标 → 阻碍 → 转折 → 结局”写；每一步写清“因为什么 → 谁做了什么 → 导致什么”。
-4. 指代明确：正文里写角色代称（男主/女主/男反/女反/配角1…），不要用“他/她/对方/那个人”指代不清。
-5. 关键细节放电影：在决定爽感的节点写清动作、神态、台词或微表情，但不要逐动作复述，不要写“镜头切到/镜头切回/画面/特写/拉远”等编剧术语。
-6. 明暗双线强挂钩：明线写台前硬撑与反击，暗线写幕后提前布局。
-7. 落地影响有闭环：交代角色关系、主线悬念、外部格局的实质洗牌。
+【最重要的要求】
+这是一张给网文作者直接照着写的故事卡，不是提纲，也不是章节摘要。必须满足：
+1. **至少 10 个剧情点（steps 必须 10–14 个，少于 10 个视为不合格）**。每个剧情点是一个能拍成戏的具体事件，按时间顺序把整段剧情讲透，不能合并成笼统的“局势升级”。
+2. **用网文语言写清楚**：读故事卡的人不看原文也能复述这段剧情。每点写清“谁因为什么 → 做了什么/说了什么 → 对方怎么反应 → 导致什么后果”；要有冲突、有情绪、有反转、有具体动作或台词。不要写成“主角成长了”“矛盾激化”这种空话，不要堆名词，不要用“主角A/事件B”这种抽象代称。
+3. **因果链完整**：每一步的结果要成为下一步的原因，直到最终结局；不能跳步，不能突然出现没有铺垫的设定或人物。
+4. **起承转合分布**：前 1–3 点起（处境、目标、第一个麻烦），中间 4–5 点承（压力升级、对手出招、主角受阻/吃瘪），第 6–8 点转（误判、底牌、反击、局势翻转），最后 2–3 点合（最终结果、代价、关系与格局变化）。phase 只能填 起/承/转/合。
+5. **合必须落地**：outcome 和最后阶段的剧情点写最终发生了什么、主角最后处于什么新状态、谁得到了什么/失去了什么。不能把“决心离开”“决定分手”“正面相遇”“攥紧裙摆强撑”“得知真相”当成结局。
+6. **原文引用 quotes**：从剧情材料里摘 2–4 句最有画面感/最能代表转折的原文短句（每句 8–60 字，逐字摘自材料，不要改写、不要编造），并标明所在章节标题。
+7. **指代明确**：用角色代称（男主/女主/男反/女反/配角1…）或明确称谓，不要连续用指代不明的“他/她/对方/那个人”。
+8. **不写镜头术语**：不要写“镜头切到/镜头切回/画面/特写/拉远”，不要逐动作流水账；只写事件层的动作、台词、神态、反应和结果。
+9. **明暗双线强挂钩**：明线写台前谁在硬撑/反击，暗线写幕后谁在提前布局；明暗线要在剧情点里落到实处。
+10. **落地影响有闭环**：交代角色关系、主线悬念、外部格局的实质洗牌。
 
-如果素材不足以支撑 4 个有区分度的步骤，或看不出最终结局，输出 {{}}。
+如果素材不足以支撑 10 个有区分度的剧情点，或看不出最终结局，输出 {{}}。
 
 输出 JSON 对象：
 {{
   "title": "6-14 字，像「背后高人」这样的故事名，不要写第几章",
-  "goal": "20-40 字，主角在这段剧情里想要什么",
-  "summary": "80-150 字，按起因→目标→阻碍→转折→结局写，人物用角色代称",
+  "goal": "30-80 字，主角在这段剧情里想要什么、为什么现在必须行动",
+  "summary": "200-400 字，用网文语言按起因→目标→阻碍→连续转折→最终结局讲清整段故事；人物用角色代称，不写空泛套话",
   "steps": [
-    {{"phase": "起|承|转|合", "title": "6-12 字步骤名", "description": "60-140 字，写清谁因为什么做了什么、导致什么；不要用指代不明的他/她；不要写镜头语言", "substeps": ["关键子步骤，0-3 条"]}}
+    {{"phase": "起|承|转|合", "title": "6-16 字剧情点名", "description": "80-180 字，像讲故事一样写清：谁因为什么做了什么/说了什么，对方什么反应，导致什么后果；要有冲突和情绪，不要写镜头语言", "substeps": ["可选：0-3 条关键细节/台词/伏笔，每条 10-40 字"]}}
   ],
-  "outcome": "40-80 字，最终结果：得到/失去什么，关系或格局发生了什么不可逆变化。禁止写‘决心离开/决定分手/正面相遇/强撑’这类未完成状态",
+  "outcome": "60-120 字，最终结果：得到/失去什么，关系、地位、事业或悬念发生了什么不可逆变化；禁止未完成状态",
   "lines": {{"bright": "明线：台前谁在硬撑/反击", "dark": "暗线：幕后谁在提前布局"}},
   "impact": {{"characters": "对角色关系的影响", "plot": "对主线悬念的影响", "world": "对外部格局的影响"}},
+  "quotes": [
+    {{"chapter": "第X章 章名", "text": "逐字摘自原文的短句，8-60 字，不要改写"}}
+  ],
   "tags": ["3-5 个短标签"],
   "intensity": 1-5 的整数
 }}
 
-剧情材料：
+剧情材料（含原文；quotes 必须逐字来自这里）：
 {digest}"""},
         ],
         temperature=0.25,
-        max_tokens=2600,
+        max_tokens=5200,
     )
     data = llm.parse_json_object(content)
     if not data:
@@ -1105,52 +1223,59 @@ async def llm_story_card(
         return None
 
     raw_steps = data.get("steps") or []
-    steps = []
-    phases = {"起", "承", "转", "合"}
+    steps: list[dict[str, Any]] = []
+    phases = set(cards_module.PHASES)
     for step in raw_steps:
         if not isinstance(step, dict):
             continue
         desc = _story_sentence(str(step.get("description") or "").strip())
-        if len(desc) < 30:
+        if len(desc) < 20:
             continue
         phase = str(step.get("phase") or "").strip()
         if phase not in phases:
             phase = ""
         subs = step.get("substeps") or []
+        if isinstance(subs, str):
+            subs = [subs]
         steps.append({
             "phase": phase,
-            "title": truncate(str(step.get("title") or "").strip(), 24),
-            "description": truncate(desc, 220),
-            "substeps": [truncate(str(x), 120) for x in subs if str(x).strip()][:3],
+            "title": truncate(str(step.get("title") or "").strip(), 40),
+            "description": truncate(desc, 360),
+            "substeps": [truncate(str(x), 160) for x in subs if str(x).strip()][:4],
         })
-    if len(steps) < 4:
-        _log("reject", f"故事卡有效步骤不足 4 个（{len(steps)}）", {"raw_steps": len(raw_steps)})
+    if len(steps) < cards_module.MIN_STORY_STEPS:
+        _log(
+            "reject",
+            f"故事卡有效剧情点不足 {cards_module.MIN_STORY_STEPS} 个（{len(steps)}）",
+            {"raw_steps": len(raw_steps)},
+        )
         return None
     for i, step in enumerate(steps):
         if not step["phase"]:
             step["phase"] = _default_phase(i, len(steps))
 
     lines_raw = data.get("lines") if isinstance(data.get("lines"), dict) else {}
-    bright = truncate(str(lines_raw.get("bright") or ""), 140)
-    dark = truncate(str(lines_raw.get("dark") or ""), 140)
+    bright = truncate(str(lines_raw.get("bright") or ""), 240)
+    dark = truncate(str(lines_raw.get("dark") or ""), 240)
     if not bright or not dark:
         _log("reject", "故事卡缺少明线或暗线")
         return None
-    goal = truncate(_story_sentence(str(data.get("goal") or "")), 140)
-    outcome = truncate(_story_sentence(str(data.get("outcome") or "")), 220)
+    goal = truncate(_story_sentence(str(data.get("goal") or "")), 200)
+    outcome = truncate(_story_sentence(str(data.get("outcome") or "")), 320)
     if not goal or not outcome:
         _log("reject", "故事卡缺少目标或最终结果（goal/outcome）")
         return None
+    quotes = _validate_story_quotes(data.get("quotes"), arc)
     impact_raw = data.get("impact") if isinstance(data.get("impact"), dict) else {}
     card = {
         "type": "story",
-        "title": truncate(str(data.get("title") or arc_title).strip(), 24),
+        "title": truncate(str(data.get("title") or arc_title).strip(), 60),
         "summary": truncate(_story_sentence(str(data.get("summary") or "")) or
-                            f"从「{steps[0]['title']}」起势，经 {len(steps)} 个关键节点推进，最终以「{steps[-1]['title']}」收束。", 240),
+                            f"从「{steps[0]['title']}」起势，经 {len(steps)} 个关键节点推进，最终以「{steps[-1]['title']}」收束。", 620),
         "mechanism": "",
         "template": "",
-        "excerpt": "",
-        "tags": [truncate(str(t), 12) for t in (data.get("tags") or []) if str(t).strip()][:5],
+        "excerpt": quotes[0]["text"] if quotes else "",
+        "tags": [truncate(str(t), 16) for t in (data.get("tags") or []) if str(t).strip()][:5],
         "intensity": max(1, min(5, int(data.get("intensity") or 4))),
         "position": arc[0]["position"],
         "source": "llm",
@@ -1159,7 +1284,8 @@ async def llm_story_card(
             "outcome": outcome,
             "steps": steps,
             "lines": {"bright": bright, "dark": dark},
-            "impact": {k: truncate(str(impact_raw.get(k) or ""), 160) for k in ("characters", "plot", "world")},
+            "impact": {k: truncate(str(impact_raw.get(k) or ""), 240) for k in ("characters", "plot", "world")},
+            "quotes": quotes,
             "chapter_range": [arc[0]["title"], arc[-1]["title"]],
             "chapter_ids": [ch["id"] for ch in arc],
         },
@@ -1170,29 +1296,7 @@ async def llm_story_card(
 
 
 def _story_quality(card: dict[str, Any]) -> float:
-    payload = card.get("payload") or {}
-    steps = payload.get("steps") or []
-    q = min(len(steps), 6) / 6 * 30
-    lengths = [len(s.get("description") or "") for s in steps]
-    avg = sum(lengths) / len(lengths) if lengths else 0
-    q += min(avg, 80) / 80 * 20
-    phases = {str(s.get("phase") or "") for s in steps}
-    if {"起", "承", "转", "合"} <= phases:
-        q += 10
-    elif len(phases & {"起", "承", "转", "合"}) >= 3:
-        q += 4
-    impact = payload.get("impact") or {}
-    q += 6 * sum(1 for key in ("characters", "plot", "world") if impact.get(key))
-    q += 8 if payload.get("goal") else 0
-    q += 10 if len(payload.get("outcome") or "") >= 20 else 0
-    lines = payload.get("lines") or {}
-    q += 6 if lines.get("bright") and lines.get("dark") else 0
-    summary = card.get("summary") or ""
-    q += 8 if len(summary) >= 80 else (4 if len(summary) >= 50 else 0)
-    q += 8 if card.get("source") == "llm" else 0
-    title = card.get("title") or ""
-    q += 6 if title and "章" not in title else 2
-    return round(min(100.0, q), 1)
+    return cards_module.story_quality(card)
 
 
 async def llm_story_review(
@@ -1220,24 +1324,27 @@ async def llm_story_review(
         "outcome": payload.get("outcome"),
         "lines": payload.get("lines"),
         "impact": payload.get("impact"),
+        "quotes": payload.get("quotes") or [],
     }
     content = await llm.chat_role(
         "review",
         [
             {"role": "system", "content": STORY_SYSTEM},
-            {"role": "user", "content": f"""你是故事卡审稿编辑。检查下面这张故事卡是否完整、可读、可复用。
+            {"role": "user", "content": f"""你是故事卡审稿编辑。检查下面这张故事卡是否完整、可读、可复用，并直接按标准修正。
 
-合格标准：
-1. summary 让人不看正文也知道发生了什么故事：起因、主角目标、主要阻碍、转折、最终结局。
-2. 必须真的写到“合”：outcome 和 phase=合 的步骤写的是最终结果（得到/失去什么，关系、地位、事业或悬念发生了什么不可逆变化）。
-3. 不把未完成的转折或悬念当作结局（例如刚决定离开、刚决定分手、刚正面相遇、刚得知真相）。
-4. 不写镜头语言（镜头切到/切回/画面/特写/拉远）或逐动作流水账。
-5. 人物称呼清楚：用角色代称（男主/女主/男反/女反/配角1…）或明确称谓，不要连续用指代不明的他/她。
+合格标准（全部满足才算 pass）：
+1. **至少 10 个剧情点（steps 必须 10–14 个）**，每个剧情点都是能拍成戏的具体事件；少于 10 个必须 rewrite 补足。
+2. **summary 是完整故事**：200–400 字，用网文语言按起因→目标→阻碍→连续转折→最终结局讲清；不看正文也能明白发生了什么、为什么爽/为什么虐。
+3. **每个剧情点写清因果与画面**：谁因为什么做了什么/说了什么，对方什么反应，导致什么后果；要有冲突、情绪与具体动作，不要写“主角成长了/矛盾激化”这种提纲空话，不要堆名词，不要写镜头语言（镜头切到/切回/画面/特写/拉远）或逐动作流水账。
+4. **必须真的写到“合”**：outcome 和 phase=合 的步骤写最终结果（得到/失去什么，关系、地位、事业或悬念发生了什么不可逆变化）；不把“刚决定离开/刚决定分手/刚正面相遇/刚得知真相/强撑”当结局。
+5. **原文引用 quotes**：2–4 句逐字来自剧情材料的短句（每句 8–60 字，不要改写、不要编造），并标章节标题。当前卡缺 quotes 或 quotes 不在材料中时必须补上；材料里确实找不到可摘句时可以为空。
+6. **人物称呼清楚**：用角色代称（男主/女主/男反/女反/配角1…）或明确称谓，不要连续用指代不明的他/她。
+7. **明暗双线强挂钩**，影响闭环到角色/剧情/格局。
 
-如果已经合格，verdict 填 "pass"，并在 card 里原样带上当前故事卡。
-如果不合格但剧情材料足以改写，verdict 填 "rewrite"，并在 card 里返回改写后的完整故事卡（同样 JSON 结构，至少 4 个步骤）。
-如果剧情材料不足以支撑完整结局，verdict 填 "reject"，card 填 {{}}。
-quality 用 0-100 的整数评价这张卡作为“可复用剧情蓝图”的质量：结构完整度、因果清晰度、可迁移性、信息密度。
+如果当前卡已经合格，verdict 填 "pass"，并在 card 里原样带上当前故事卡（可同时补 quotes）。
+如果不合格但剧情材料足以改写，verdict 填 "rewrite"，并在 card 里返回改写后的完整故事卡（同样 JSON 结构，steps 必须 10–14 个）。
+如果剧情材料不足以支撑完整结局或不足以支撑 10 个剧情点，verdict 填 "reject"，card 填 {{}}。
+quality 用 0-100 的整数评价这张卡作为“可复用剧情蓝图”的质量：剧情点数量与信息密度、因果清晰度、网文可读性、原文引用、可迁移性。
 
 只输出 JSON 对象：
 {{
@@ -1246,12 +1353,13 @@ quality 用 0-100 的整数评价这张卡作为“可复用剧情蓝图”的�
   "issues": ["不合格的具体原因，合格则为空数组"],
   "card": {{
     "title": "6-14 字故事名",
-    "goal": "20-40 字",
-    "summary": "80-150 字，起因→目标→阻碍→转折→结局",
-    "steps": [{{"phase": "起|承|转|合", "title": "6-12 字", "description": "60-140 字", "substeps": []}}],
-    "outcome": "40-80 字最终结果",
+    "goal": "30-80 字",
+    "summary": "200-400 字，用网文语言写起因→目标→阻碍→转折→结局",
+    "steps": [{{"phase": "起|承|转|合", "title": "6-16 字", "description": "80-180 字，写清谁做了什么、对方反应、导致什么", "substeps": []}}],
+    "outcome": "60-120 字最终结果",
     "lines": {{"bright": "明线", "dark": "暗线"}},
     "impact": {{"characters": "", "plot": "", "world": ""}},
+    "quotes": [{{"chapter": "第X章 章名", "text": "逐字原文短句"}}],
     "tags": ["3-5 个短标签"],
     "intensity": 1-5
   }}
@@ -1260,11 +1368,11 @@ quality 用 0-100 的整数评价这张卡作为“可复用剧情蓝图”的�
 当前故事卡：
 {json.dumps(current, ensure_ascii=False)}
 
-剧情材料：
+剧情材料（quotes 必须逐字来自这里）：
 {digest}"""},
         ],
         temperature=0.2,
-        max_tokens=2600,
+        max_tokens=5200,
     )
     data = llm.parse_json_object(content)
     if not isinstance(data, dict) or not data:
@@ -1289,25 +1397,28 @@ quality 用 0-100 的整数评价这张卡作为“可复用剧情蓝图”的�
 
     def _parse_steps(raw_steps: Any) -> list[dict[str, Any]]:
         steps: list[dict[str, Any]] = []
-        phases = {"起", "承", "转", "合"}
+        phases = set(cards_module.PHASES)
         for step in raw_steps or []:
             if not isinstance(step, dict):
                 continue
             desc = _story_sentence(str(step.get("description") or "").strip())
-            if len(desc) < 30:
+            if len(desc) < 20:
                 continue
             phase = str(step.get("phase") or "").strip()
             if phase not in phases:
                 phase = ""
+            subs_raw = step.get("substeps") or []
+            if isinstance(subs_raw, str):
+                subs_raw = [subs_raw]
             steps.append({
                 "phase": phase,
-                "title": truncate(str(step.get("title") or "").strip(), 24),
-                "description": truncate(desc, 220),
+                "title": truncate(str(step.get("title") or "").strip(), 40),
+                "description": truncate(desc, 360),
                 "substeps": [
-                    truncate(str(x), 120)
-                    for x in (step.get("substeps") or [])
+                    truncate(str(x), 160)
+                    for x in subs_raw
                     if str(x).strip()
-                ][:3],
+                ][:4],
             })
         for i, step in enumerate(steps):
             if not step["phase"]:
@@ -1316,9 +1427,12 @@ quality 用 0-100 的整数评价这张卡作为“可复用剧情蓝图”的�
 
     original_steps = payload.get("steps") or []
     revised_steps = _parse_steps(revised.get("steps")) if revised else []
-    steps = revised_steps if len(revised_steps) >= 4 else original_steps
-    if len(steps) < 4:
-        _log("reject", f"审稿后有效步骤不足 4 个（{len(steps)}）")
+    steps = revised_steps if len(revised_steps) >= cards_module.MIN_STORY_STEPS else original_steps
+    if len(steps) < cards_module.MIN_STORY_STEPS:
+        _log(
+            "reject",
+            f"审稿后有效剧情点不足 {cards_module.MIN_STORY_STEPS} 个（{len(steps)}）",
+        )
         return None
 
     summary = _story_sentence(str((revised or {}).get("summary") or card.get("summary") or ""))
@@ -1329,23 +1443,45 @@ quality 用 0-100 的整数评价这张卡作为“可复用剧情蓝图”的�
         return None
 
     card["title"] = truncate(
-        str((revised or {}).get("title") or card.get("title") or "").strip(), 24
+        str((revised or {}).get("title") or card.get("title") or "").strip(), 60
     )
-    card["summary"] = truncate(summary, 240)
-    payload["goal"] = truncate(goal, 140)
-    payload["outcome"] = truncate(outcome, 220)
+    card["summary"] = truncate(summary, 620)
+    payload["goal"] = truncate(goal, 200)
+    payload["outcome"] = truncate(outcome, 320)
     payload["steps"] = steps
     lines = (revised or {}).get("lines") if isinstance((revised or {}).get("lines"), dict) else {}
     if lines.get("bright") and lines.get("dark"):
         payload["lines"] = {
-            "bright": truncate(str(lines["bright"]), 140),
-            "dark": truncate(str(lines["dark"]), 140),
+            "bright": truncate(str(lines["bright"]), 240),
+            "dark": truncate(str(lines["dark"]), 240),
         }
     impact = (revised or {}).get("impact") if isinstance((revised or {}).get("impact"), dict) else {}
     payload.setdefault("impact", {})
     for key in ("characters", "plot", "world"):
         if impact.get(key):
-            payload["impact"][key] = truncate(str(impact[key]), 160)
+            payload["impact"][key] = truncate(str(impact[key]), 240)
+    quotes_raw = (revised or {}).get("quotes")
+    existing_quotes = cards_module.normalize_quotes(payload.get("quotes"))
+    revised_quotes = cards_module.normalize_quotes(quotes_raw) if quotes_raw is not None else []
+    if revised_quotes:
+        # validate against digest as well
+        verified = []
+        digest_norm = re.sub(r"\s+", "", digest or "")
+        for q in revised_quotes:
+            norm = re.sub(r"\s+", "", q["text"]).replace("…", "")
+            if not digest_norm or (norm and norm in digest_norm) or q in existing_quotes:
+                verified.append(q)
+            if len(verified) >= 4:
+                break
+        payload["quotes"] = verified or revised_quotes[:4]
+    elif existing_quotes:
+        payload["quotes"] = existing_quotes
+    if not payload.get("quotes"):
+        auto = _auto_quotes_from_digest(digest)
+        if auto:
+            payload["quotes"] = auto
+    if payload.get("quotes"):
+        card["excerpt"] = payload["quotes"][0]["text"]
     tags = (revised or {}).get("tags")
     if isinstance(tags, list) and tags:
         card["tags"] = [truncate(str(t), 12) for t in tags if str(t).strip()][:5]
@@ -1398,30 +1534,34 @@ def _rule_story_card(
     # spine should follow the arc, not every isolated trope inside it.
     steps = []
     for ch in arc:
-        ch_cards = by_chapter.get(ch["id"]) or []
-        if not ch_cards:
-            continue
-        best = max(ch_cards, key=lambda c: (float(c.get("quality") or 0), int(c["intensity"])))
-        payload = best.get("payload") or {}
-        parts: list[str] = []
-        if not steps and payload.get("hook"):
-            hook = _story_sentence(payload["hook"])
-            if hook:
-                parts.append(hook)
-        for key in ("release", "loop"):
-            sentence = _story_sentence(payload.get(key) or "")
-            if sentence and sentence not in parts:
-                parts.append(sentence)
-        description = "；".join(parts[:2])
-        if not description:
-            continue
-        steps.append({
-            "phase": "",
-            "title": truncate(short_title(ch), 24),
-            "description": truncate(description, 200),
-            "substeps": [],
-        })
-    if len(steps) < 4:
+        ch_cards = sorted(
+            by_chapter.get(ch["id"]) or [],
+            key=lambda c: (float(c.get("position") or 0), float(c.get("quality") or 0)),
+        )
+        for card in ch_cards:
+            payload = card.get("payload") or {}
+            parts: list[str] = []
+            for key in ("conflict", "release", "loop", "hook"):
+                sentence = _story_sentence(payload.get(key) or "")
+                if sentence and sentence not in parts:
+                    parts.append(sentence)
+            if not parts:
+                summary = _story_sentence(card.get("summary") or "")
+                if summary:
+                    parts.append(summary)
+            description = "；".join(parts[:3])
+            if not description:
+                continue
+            steps.append({
+                "phase": "",
+                "title": truncate(
+                    f"{short_title(ch)}·{card.get('title') or type_name(card.get('type') or '')}",
+                    40,
+                ),
+                "description": truncate(description, 300),
+                "substeps": [],
+            })
+    if len(steps) < cards_module.MIN_STORY_STEPS:
         return None
     for i, step in enumerate(steps):
         step["phase"] = _default_phase(i, len(steps))
@@ -1792,6 +1932,12 @@ def _anonymize_story(card: dict[str, Any], role_map: dict[str, str]) -> None:
         payload["lines"][key] = _anonymize(str(value), role_map)
     for key, value in (payload.get("impact") or {}).items():
         payload["impact"][key] = _anonymize(str(value), role_map)
+    for quote in payload.get("quotes") or []:
+        if isinstance(quote, dict):
+            quote["text"] = _anonymize(str(quote.get("text") or ""), role_map)
+            if quote.get("chapter"):
+                quote["chapter"] = _anonymize(str(quote["chapter"]), role_map)
+    card["excerpt"] = _anonymize(str(card.get("excerpt") or ""), role_map)
     card["tags"] = [_anonymize(str(t), role_map) for t in (card.get("tags") or [])]
 
 

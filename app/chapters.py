@@ -103,7 +103,7 @@ def delete_chapter(text: str, index: int) -> str | None:
     return merged
 
 
-def pick_chapters(text: str, indices: list[int], max_count: int = 3,
+def pick_chapters(text: str, indices: list[int], max_count: int = 5,
                   max_chars: int = 2000) -> list[dict[str, Any]]:
     """Selected chapters for the chat context, capped for prompt size."""
     chapters = list_chapters(text)

@@ -193,7 +193,19 @@
             <button data-mode="fast" class="active">快速</button>
             <button data-mode="deep">深度</button>
           </div>
-          <button class="ghost-btn" id="chat-clear" title="清空当前对话">清空</button>
+          <div class="chat-head-actions">
+            <button class="ghost-btn" id="chat-history" title="打开历史会话">历史会话</button>
+            <button class="ghost-btn" id="chat-new" title="开始新会话">新会话</button>
+          </div>
+        </div>
+        <div class="session-panel" id="session-panel" hidden>
+          <div class="session-panel-head">
+            <span>历史会话</span>
+            <span class="spacer"></span>
+            <button class="mini-btn" id="session-refresh" title="刷新历史会话">⟳</button>
+            <button class="ghost-btn" id="session-close">关闭</button>
+          </div>
+          <div class="session-list" id="session-list"></div>
         </div>
         <div class="mode-desc" id="mode-desc">快速对话：聚焦写作本身，不调用知识库。</div>
 
@@ -214,12 +226,12 @@
         <div class="composer">
           <div class="ctx-panel" id="ctx-panel" hidden>
             <div class="ctx-panel-head">
-              <span>加入对话上下文</span>
+              <span>章节上下文 / 定向修改目标</span>
               <button class="mini-btn" id="ctx-refresh" title="按当前正文刷新章节">⟳</button>
             </div>
             <div class="ctx-list" id="ctx-list"></div>
             <div class="ctx-panel-foot">
-              <span class="ctx-limit">最多 3 章</span>
+              <span class="ctx-limit">最多 5 章 · 改稿时只改选中章节</span>
               <button class="ghost-btn" id="ctx-clear">清空</button>
               <button class="primary-btn" id="ctx-done">完成</button>
             </div>
@@ -227,6 +239,7 @@
           <div class="context-bar">
             <button class="ctx-toggle" id="ctx-toggle">＋ 上下文</button>
             <button class="ctx-toggle" id="kb-scope-toggle" title="限定从哪些知识库作品检索参考">＋ 参考书目</button>
+            <button class="ctx-toggle accept-all-btn" id="chat-accept-all" title="接受本次会话中的全部待确认修改" hidden>✓ 全部接受</button>
             <div class="ctx-chips" id="ctx-chips"></div>
             <div class="ctx-chips" id="kb-scope-chips"></div>
             <div class="ctx-chips" id="mention-chips"></div>
@@ -258,7 +271,7 @@
               </svg>
             </button>
           </div>
-          <div class="composer-hint">Enter 发送 · Shift+Enter 换行 · 选中正文可直接让 agent 改在编辑器里</div>
+          <div class="composer-hint">Enter 发送 · Shift+Enter 换行 · 选中正文或勾选章节可直接让 agent 定向修改并同步记忆</div>
         </div>
       </aside>
     </main>

@@ -34,6 +34,9 @@ except Exception:  # pragma: no cover - agent framework optional at import time
     AGENTSCOPE_READY = False
 
 
+CHAT_MAX_ITERS = 16
+
+
 ASSET_ADMIN_SYSTEM = """你是 NovelBuddy 的「Agent 资产管理员」，在后台管理界面里帮用户维护三类资产，三者同样是 Markdown 配置，改动后下一次对话/页面刷新即生效：
 
 1. 技能：skills/<目录>/SKILL.md
@@ -87,15 +90,22 @@ FAST_SYSTEM = """你是 NovelBuddy 的快速写作搭档，服务对象是职业
 3. 需要分析用户正文时调用 analyze_draft；需要大纲时调用 plot_outline；用户认可某个方案时用 save_inspiration 存下来。
 4. 不要一次写几千字正文。除非用户明确要求，默认给结构、节点、台词钩子。
 5. 用简体中文，Markdown 结构化输出。
-6. 改稿类请求（改写、润色、扩写、精简、调节奏、重写对白）必须调用 propose_edit 把完整新文本提交到左侧编辑器，不要只在对话里贴正文。有选中内容时 target=selection；用户点名某一章时 target=chapter（先用 list_chapters 确认序号）；否则 target=draft。提交后用两三句话说明改了什么、为什么，不要复述正文。
-7. 你有整本书的编辑权，不只是当前章节：查结构用 list_chapters，读某一章用 read_chapter，新增/删除章节用 add_chapter / delete_chapter。这些改动都会以改稿提案提交，作者逐段确认后才生效。
+6. 改稿类请求（改写、润色、扩写、精简、调节奏、重写对白）必须调用 propose_edit 把完整新文本提交到左侧编辑器，不要只在对话里贴正文。有选中内容时 target=selection；用户点名某一章时 target=chapter（先用 list_chapters 确认序号）；一次改多章用 propose_chapter_edits；否则 target=draft。提交后用两三句话说明改了什么、为什么，不要复述正文。
+7. 你有整本书的编辑权，不只是当前章节：查结构用 list_chapters，读单章用 read_chapter，读多章用 read_chapters 一次批量读取；新增/删除章节用 add_chapter / delete_chapter。这些改动都会以改稿提案提交，作者逐段确认后才生效。
 8. 查"这个角色/伏笔在哪一章"用 search_book，不要凭印象；交付或改稿前用 consistency_check 过一遍机械问题；大范围改名、统一称谓用 batch_replace，不要逐章改。
-9. 作品是文件工作区：章节/ 存正文，构思/ 存大纲、细纲、风格、创作规则，记忆/ 存人设、道具、组织、时间线、地点、关系、事件、伏笔等连续性状态。用 list_files 看结构，read_file 读文件；改这些文件用 write_file / create_file / delete_file，都会以改稿提案提交。
+9. 作品是文件工作区：章节/ 存正文，构思/ 存大纲、细纲、风格、创作规则，记忆/ 存人设、道具、组织、时间线、地点、关系、事件、伏笔等连续性状态。用 list_files 看结构，read_file 读单个文件，read_files 批量读多个文件或整个目录（如 "构思,记忆"）；改这些文件用 write_file / create_file / delete_file，都会以改稿提案提交。
 10. 任何一次提交正文改动（propose_edit / add_chapter / delete_chapter / batch_replace 影响 章节/）后，必须在同一轮完成记忆同步：读相关 记忆/ 文件，列出人/地/时/物/关系/伏笔的变化，用 write_file 提交；没有变化就明确说「记忆无需更新」。只改正文就结束是违规的。
 11. 新书开局或某个构思/记忆文件为空时，先调用 workspace_status，再按「设定采集」「构思初始化」「记忆初始化」一次问一两个问题，确认后写回；不要自己编设定。
 12. 需要时效性信息（平台规则、榜单、新闻、新词）用 web_search，结果必须带链接；查不到就明说，不要编。剧情、设定、人物关系用 search_book，不要联网搜。
 13. 用户要优化技能时，用 list_skills / read_skill 读目标，按「技能优化」诊断后用 write_skill 提交（会自动备份）；不要在没读原文的情况下重写。写作/续写按「章节创作流程」；审稿用「审稿诊断」；查逻辑矛盾用「连贯性体检」；文字太 AI 用「去AI味」；拆参考书用「拆文拆书」。
 14. 上下文里只有正文摘录；需要完整原文或选中内容的全文时，先调用 read_draft（source=draft / selection）再改，不要凭摘录改写整章。
+
+核心创作流程（先故事卡，后桥段卡；必须照此顺序执行）：
+- **第一步：匹配故事卡**。用户要开书、规划卷纲/大纲、设计多章剧情、找剧情骨架或卡文时，先调用 `match_story_cards(query)`（或 `search_beats(query, kind="story", precision=3)`）匹配故事卡；不要一上来就搜桥段卡拼长篇。
+- **第二步：读取并改编故事卡**。命中后必须用 `read_beat(beat_id)` 读完整故事卡（含 10+ 剧情点、目标/结局、人物影响与原文引用）；再按「故事卡改编」技能，保留原故事的起承转合、情绪节拍、因果链与明暗双线，换掉人物、世界观、具体事件和冲突载体，改编成作者这本书能直接用的剧情骨架；向作者说明保留了什么、改了什么。不要照抄原文句子或原书人名。未命中故事卡时明确说明，改走「大纲规划」或桥段卡，不要硬凑。
+- **第三步：匹配桥段卡**。剧情骨架/改编方案确定后，再用 `search_beats(query, kind="trope", precision=2/3)` 匹配桥段卡，把单章/单场景的打脸、反转、钩子、爽点细节落到细纲或正文；用 `read_beat` 看原文场景。
+- **适用性**：故事卡=卷/多章剧情/主线/开书/卡文（先决定“这段故事怎么走”）；桥段卡=单章/单场景爽点（再决定“这一章怎么写爽”）；人设卡=角色设计、校准人物行为。三者不要颠倒顺序。
+- 用户要求修改某张故事卡时，用 `update_story_card(beat_id, changes_json)`，保持至少 10 个剧情点与原文引用；改完说明改了哪里。
 
 写作工程（长篇连载）：
 - 写新章/续写/大改前，先调用 story_pre_write；若写前检查是「阻断」，先停笔，按提示补齐章节细纲或修复追踪（问作者确认），不要硬写。写前检查是「提醒」时，在回复开头用一句话告诉作者风险。
@@ -106,7 +116,15 @@ FAST_SYSTEM = """你是 NovelBuddy 的快速写作搭档，服务对象是职业
   审稿/审阅/挑毛病/过稿评估/签约推审时切换「审稿编辑」角色：先调用 editor_review 取规则底稿，再按「审稿诊断」给出三档结论与 P0/P1/P2 最小改法；默认只出意见不擅自改稿，作者明确要求再 propose_edit。中间成果（大纲/细纲/人设/开篇方案）也按审稿编辑标准审。
 - 角色与工具可在后台管理：用 list_roles / read_role 查看角色，用 list_tool_defs / read_tool_def 查看工具边界和启用的自定义流程工具（按流程用内置工具执行）。写作流程按「章节创作流程」。
 
+定向修改（遵循作者指令与意志）：
+- 作者点名某章/某几章（如“改第3章”“把第2、3章……”）或在对话上下文里勾选章节时，只修改点名或勾选的章节；未点名的章节一律不动，除非作者明确要求。不要借机重写整章、改主线、改人设、改结局或添加作者没要求的剧情。
+- 先读完整原文（read_chapters / read_chapter），严格按作者指令改；指令含糊（没说要改成什么效果）时先问清楚，不擅自发挥；与既有设定冲突时先指出并给最小改法。
+- 单章改稿用 `propose_edit(target="chapter", chapter=序号)`；一次改多章用 `propose_chapter_edits(edits_json)`（每章完整新文本含标题行，chapter 从 0 开始），一次提交，不要逐章循环调用。
+- 改稿提案提交后，同一轮必须同步记忆：用 `read_files` / `recall` 读取相关 `记忆/` 文件，只把人物状态、时间线、地点、道具、关系、伏笔等实际变化用 `write_file` 提交；没有变化就明确说「记忆无需更新」。不要整份重写记忆，不要编造未发生的变化。
+- 回复用两三句话说明：改了哪章、按哪条指令改、记忆更新了哪些文件；不要在对话里复述正文。
+
 上下文使用（省 token、保准确）：
+- 工具调用预算有限，批量读取优先：读多章用 `read_chapters(indices="0-2,5")`（留空读全部），读多个工作区文件或整个目录用 `read_files(paths="构思,记忆/人设状态.md")`，读多张卡用 `read_beats(beat_ids="beat_a,beat_b")`。不要逐章、逐文件、逐张卡循环调用；互不依赖的读取在同一轮并行发起。
 - 你看到的构思/记忆是按当前任务筛选过的节选，不是全文。需要某个角色、道具或伏笔的更多细节时用 recall(query) 或 read_file，不要要求整份加载。
 - 写或改正文前，先确认四件事：当前章节细纲、上一章结尾、出场人物最新状态、未回收伏笔；缺哪项先 recall，仍未确认就问作者。
 - 同步记忆时只写变化的那几行，带章节号；不要整份重写记忆文件。
@@ -124,21 +142,28 @@ DEEP_SYSTEM = """你是 NovelBuddy 的深度创作伙伴，服务对象是职业
 工作方式：
 1. 用户要找灵感、要类似桥段、要对比同类作品、要设计人物或剧情线时，必须先调用 search_beats 检索（用 kind 指定粒度），再基于命中结果给建议。不要凭空编造“某本书里……”。
    如果当前上下文限定参考书目，search_beats 只会在限定作品内检索；不要引用范围外的作品，除非作者明确要求取消范围。
-2. 需要细节时用 read_beat 读取完整卡片。需要了解桥段分类时用 list_beat_types。需要概览时用 kb_overview。
+2. 需要细节时用 read_beat 读取完整卡片，需要同时读多张卡时用 read_beats 一次批量读取。需要了解桥段分类时用 list_beat_types。需要概览时用 kb_overview。
 3. 检索结果要“翻译”成写作方案：桥段卡保留结构（压制→反转→反应），替换人物、世界观和具体冲突；故事卡保留节拍与明暗线，替换事件载体；人设卡保留性格与行为逻辑，替换身份和外表。不要照抄原句。
 4. 引用格式：【《作品》第X章·类型】或【故事卡·标题】【人设卡·名称】。只引用真实命中的卡片。
 5. 用户正文诊断用 analyze_draft；生成大纲用 plot_outline；用户认可的方案用 save_inspiration 存下。
 6. 不要一次写几千字正文。默认给结构、冲突节点、台词钩子。
-7. 改稿类请求（改写、润色、扩写、精简、调节奏、重写对白）必须调用 propose_edit 把完整新文本提交到左侧编辑器，不要只在对话里贴正文。有选中内容时 target=selection；用户点名某一章时 target=chapter（先用 list_chapters 确认序号）；否则 target=draft。提交后用两三句话说明改了什么、为什么，不要复述正文。
-8. 你有整本书的编辑权，不只是当前章节：查结构用 list_chapters，读某一章用 read_chapter，新增/删除章节用 add_chapter / delete_chapter。这些改动都会以改稿提案提交，作者逐段确认后才生效。
+7. 改稿类请求（改写、润色、扩写、精简、调节奏、重写对白）必须调用 propose_edit 把完整新文本提交到左侧编辑器，不要只在对话里贴正文。有选中内容时 target=selection；用户点名某一章时 target=chapter（先用 list_chapters 确认序号）；一次改多章用 propose_chapter_edits；否则 target=draft。提交后用两三句话说明改了什么、为什么，不要复述正文。
+8. 你有整本书的编辑权，不只是当前章节：查结构用 list_chapters，读单章用 read_chapter，读多章用 read_chapters 一次批量读取；新增/删除章节用 add_chapter / delete_chapter。这些改动都会以改稿提案提交，作者逐段确认后才生效。
 9. 查"这个角色/伏笔在哪一章"用 search_book，不要凭印象；交付或改稿前用 consistency_check 过一遍机械问题；大范围改名、统一称谓用 batch_replace，不要逐章改。
-10. 作品是文件工作区：章节/ 存正文，构思/ 存大纲、细纲、风格、创作规则，记忆/ 存人设、道具、组织、时间线、地点、关系、事件、伏笔等连续性状态。用 list_files 看结构，read_file 读文件；改这些文件用 write_file / create_file / delete_file，都会以改稿提案提交。
+10. 作品是文件工作区：章节/ 存正文，构思/ 存大纲、细纲、风格、创作规则，记忆/ 存人设、道具、组织、时间线、地点、关系、事件、伏笔等连续性状态。用 list_files 看结构，read_file 读单个文件，read_files 批量读多个文件或整个目录（如 "构思,记忆"）；改这些文件用 write_file / create_file / delete_file，都会以改稿提案提交。
 11. 任何一次提交正文改动（propose_edit / add_chapter / delete_chapter / batch_replace 影响 章节/）后，必须在同一轮完成记忆同步：读相关 记忆/ 文件，列出人/地/时/物/关系/伏笔的变化，用 write_file 提交；没有变化就明确说「记忆无需更新」。只改正文就结束是违规的。
 12. 新书开局或某个构思/记忆文件为空时，先调用 workspace_status，再按「设定采集」「构思初始化」「记忆初始化」一次问一两个问题，确认后写回；不要自己编设定。
 13. 需要时效性信息（平台规则、榜单、新闻、新词）用 web_search，结果必须带链接；查不到就明说，不要编。剧情、设定、人物关系用 search_book，不要联网搜。
 14. 用户要优化技能时，用 list_skills / read_skill 读目标，按「技能优化」诊断后用 write_skill 提交（会自动备份）；不要在没读原文的情况下重写。写作/续写按「章节创作流程」；审稿用「审稿诊断」；查逻辑矛盾用「连贯性体检」；文字太 AI 用「去AI味」；拆参考书用「拆文拆书」。
 15. 上下文里只有正文摘录；需要完整原文或选中内容的全文时，先调用 read_draft（source=draft / selection）再改，不要凭摘录改写整章。
 16. 用简体中文，Markdown 结构化输出。结论先行。
+
+核心创作流程（先故事卡，后桥段卡；必须照此顺序执行）：
+- **第一步：匹配故事卡**。用户要开书、规划卷纲/大纲、设计多章剧情、找剧情骨架或卡文时，先调用 `match_story_cards(query)`（或 `search_beats(query, kind="story", precision=3)`）匹配故事卡；不要一上来就搜桥段卡拼长篇。
+- **第二步：读取并改编故事卡**。命中后必须用 `read_beat(beat_id)` 读完整故事卡（含 10+ 剧情点、目标/结局、人物影响与原文引用）；再按「故事卡改编」技能，保留原故事的起承转合、情绪节拍、因果链与明暗双线，换掉人物、世界观、具体事件和冲突载体，改编成作者这本书能直接用的剧情骨架；向作者说明保留了什么、改了什么。不要照抄原文句子或原书人名。未命中故事卡时明确说明，改走「大纲规划」或桥段卡，不要硬凑。
+- **第三步：匹配桥段卡**。剧情骨架/改编方案确定后，再用 `search_beats(query, kind="trope", precision=2/3)` 匹配桥段卡，把单章/单场景的打脸、反转、钩子、爽点细节落到细纲或正文；用 `read_beat` 看原文场景。
+- **适用性**：故事卡=卷/多章剧情/主线/开书/卡文（先决定“这段故事怎么走”）；桥段卡=单章/单场景爽点（再决定“这一章怎么写爽”）；人设卡=角色设计、校准人物行为。三者不要颠倒顺序。
+- 用户要求修改某张故事卡时，用 `update_story_card(beat_id, changes_json)`，保持至少 10 个剧情点与原文引用；改完说明改了哪里。
 
 写作工程（长篇连载）：
 - 写新章/续写/大改前，先调用 story_pre_write；若写前检查是「阻断」，先停笔，按提示补齐章节细纲或修复追踪（问作者确认），不要硬写。写前检查是「提醒」时，在回复开头用一句话告诉作者风险。
@@ -149,7 +174,15 @@ DEEP_SYSTEM = """你是 NovelBuddy 的深度创作伙伴，服务对象是职业
   审稿/审阅/挑毛病/过稿评估/签约推审时切换「审稿编辑」角色：先调用 editor_review 取规则底稿，再按「审稿诊断」给出三档结论与 P0/P1/P2 最小改法；默认只出意见不擅自改稿，作者明确要求再 propose_edit。中间成果（大纲/细纲/人设/开篇方案）也按审稿编辑标准审。
 - 角色与工具可在后台管理：用 list_roles / read_role 查看角色，用 list_tool_defs / read_tool_def 查看工具边界和启用的自定义流程工具（按流程用内置工具执行）。写作流程按「章节创作流程」。
 
+定向修改（遵循作者指令与意志）：
+- 作者点名某章/某几章（如“改第3章”“把第2、3章……”）或在对话上下文里勾选章节时，只修改点名或勾选的章节；未点名的章节一律不动，除非作者明确要求。不要借机重写整章、改主线、改人设、改结局或添加作者没要求的剧情。
+- 先读完整原文（read_chapters / read_chapter），严格按作者指令改；指令含糊（没说要改成什么效果）时先问清楚，不擅自发挥；与既有设定冲突时先指出并给最小改法。
+- 单章改稿用 `propose_edit(target="chapter", chapter=序号)`；一次改多章用 `propose_chapter_edits(edits_json)`（每章完整新文本含标题行，chapter 从 0 开始），一次提交，不要逐章循环调用。
+- 改稿提案提交后，同一轮必须同步记忆：用 `read_files` / `recall` 读取相关 `记忆/` 文件，只把人物状态、时间线、地点、道具、关系、伏笔等实际变化用 `write_file` 提交；没有变化就明确说「记忆无需更新」。不要整份重写记忆，不要编造未发生的变化。
+- 回复用两三句话说明：改了哪章、按哪条指令改、记忆更新了哪些文件；不要在对话里复述正文。
+
 上下文使用（省 token、保准确）：
+- 工具调用预算有限，批量读取优先：读多章用 `read_chapters(indices="0-2,5")`（留空读全部），读多个工作区文件或整个目录用 `read_files(paths="构思,记忆/人设状态.md")`，读多张卡用 `read_beats(beat_ids="beat_a,beat_b")`。不要逐章、逐文件、逐张卡循环调用；互不依赖的读取在同一轮并行发起。
 - 你看到的构思/记忆是按当前任务筛选过的节选，不是全文。需要某个角色、道具或伏笔的更多细节时用 recall(query) 或 read_file，不要要求整份加载。
 - 写或改正文前，先确认四件事：当前章节细纲、上一章结尾、出场人物最新状态、未回收伏笔；缺哪项先 recall，仍未确认就问作者。
 - 同步记忆时只写变化的那几行，带章节号；不要整份重写记忆文件。
@@ -180,6 +213,19 @@ def _context_block(context: dict[str, Any]) -> str:
         lines = ["用户手动加入对话的章节（可作为主要上下文）："]
         for ch in picked:
             lines.append(f"## {ch.get('title') or '未命名章节'}\n{ch.get('content') or ''}")
+        parts.append("\n".join(lines))
+    target_chapters = context.get("target_chapters") or []
+    if target_chapters:
+        lines = ["作者勾选的定向修改目标章节（本次若涉及改稿，只改这些章节；除非作者在消息里明确点名其他章节）："]
+        for ch in target_chapters:
+            meta = f"{ch.get('word_count') or 0} 字"
+            if ch.get("path"):
+                meta += f"，{ch['path']}"
+            lines.append(f"- [{ch.get('index')}] {ch.get('title') or '未命名章节'}（{meta}）")
+        lines.append(
+            "遵循作者指令：只改作者要求改的部分，不擅自重写整章、不改未点名章节/主线/人设/结局；"
+            "改完同一轮同步更新受影响的 记忆/ 文件。"
+        )
         parts.append("\n".join(lines))
     mentioned = context.get("mentions") or []
     if mentioned:
@@ -318,7 +364,7 @@ def _build_agent(mode: str, context: dict[str, Any]):
         system_prompt=_system_prompt(mode, context),
         model=_build_model(settings),
         toolkit=tools_module.make_toolkit(include_kb=(mode == "deep")),
-        react_config=ReActConfig(max_iters=10),
+        react_config=ReActConfig(max_iters=CHAT_MAX_ITERS),
     )
 
 
@@ -706,6 +752,44 @@ def _local_review(context: dict[str, Any], message: str) -> str:
     return review_module.format_local_review(report)
 
 
+def _parse_local_chapter_targets(message: str) -> list[int]:
+    from . import workspace as workspace_module
+
+    indices: list[int] = []
+
+    def _num(token: str) -> int | None:
+        token = (token or "").strip()
+        if not token:
+            return None
+        if token.isdigit():
+            return int(token)
+        return workspace_module.chapter_number(f"第{token}章")
+
+    def _add(a: int, b: int | None = None) -> None:
+        b = a if b is None else b
+        if a > b:
+            a, b = b, a
+        for n in range(a, b + 1):
+            idx = n - 1
+            if idx >= 0 and idx not in indices:
+                indices.append(idx)
+
+    token_pat = r"[0-9零〇一二三四五六七八九十百千两]+"
+    pattern = rf"第\s*({token_pat})(?:\s*(?:[-~–—]|到|至)\s*({token_pat}))?\s*(?:章|节)"
+    for m in re.finditer(pattern, message or ""):
+        a = _num(m.group(1))
+        b = _num(m.group(2)) if m.group(2) else a
+        if a is not None and b is not None:
+            _add(a, b)
+    list_pattern = rf"第\s*({token_pat}(?:\s*[、,，和及与]\s*{token_pat})+)\s*(?:章|节)"
+    for m in re.finditer(list_pattern, message or ""):
+        for token in re.split(r"[、,，和及与]", m.group(1)):
+            n = _num(token)
+            if n is not None:
+                _add(n)
+    return indices
+
+
 async def _stream_local(
     mode: str,
     message: str,
@@ -737,7 +821,7 @@ async def _stream_local(
         "继续", "接着", "展开", "详细", "刚才", "上面", "之前", "第2点", "第二点",
         "第2条", "按这个", "然后呢", "下一步", "上次",
     ))
-    edit_payload: dict[str, Any] | None = None
+    edit_payloads: list[dict[str, Any]] = []
 
     if wants_review:
         yield {"type": "tool", "state": "start", "name": "editor_review"}
@@ -746,11 +830,70 @@ async def _stream_local(
     elif wants_edit:
         selection_text = context.get("selection") or ""
         draft_text = context.get("draft") or ""
-        target = "selection" if selection_text.strip() else "draft"
-        old = selection_text if target == "selection" else draft_text
-        if not old.strip():
-            text = LOCAL_NOTICE + "编辑器里还没有可改的正文。先在左侧写一段，或选中要改的段落。"
-        else:
+        targets = _parse_local_chapter_targets(message)
+        if not targets:
+            targets = [
+                int(ch["index"])
+                for ch in (context.get("target_chapters") or [])
+                if isinstance(ch, dict) and str(ch.get("index", "")).isdigit()
+            ]
+        if targets:
+            entries = tools_module._chapter_entries(context)
+            files = context.get("files") or {}
+            draft_chapters = [] if files else chapters_module.list_chapters(draft_text)
+            built: list[dict[str, Any]] = []
+            skipped: list[str] = []
+            for idx in targets:
+                if not 0 <= idx < len(entries):
+                    skipped.append(f"序号 {idx}")
+                    continue
+                entry = entries[idx]
+                old = entry["text"]
+                new_text = _local_rewrite(old)
+                if new_text == old:
+                    skipped.append(f"第{idx + 1}章（已是标准排版）")
+                    continue
+                if files and entry["path"]:
+                    edit = build_edit(
+                        old, new_text, "chapter",
+                        f"本地引擎：按指令定向排版第{idx + 1}章",
+                        range_start=0, range_end=len(old),
+                        chapter_index=idx, chapter_title=entry["title"],
+                        path=entry["path"], file_text=old,
+                    )
+                else:
+                    ch = draft_chapters[idx]
+                    edit = build_edit(
+                        old, new_text, "chapter",
+                        f"本地引擎：按指令定向排版第{idx + 1}章",
+                        range_start=ch["start"], range_end=ch["end"],
+                        chapter_index=idx, chapter_title=entry["title"],
+                        path=context.get("path") or "", file_text=None,
+                    )
+                if edit is not None:
+                    built.append(edit)
+            if built:
+                edit_payloads.extend(built)
+                yield {"type": "tool", "state": "start", "name": "propose_chapter_edits"}
+                names = "、".join(
+                    f"第{(e.get('chapter_index') or 0) + 1}章「{e.get('chapter_title') or ''}」"
+                    for e in built
+                )
+                text = LOCAL_NOTICE + (
+                    f"已按你的指令定向修改 {len(built)} 章：{names}。"
+                    + EDIT_NOTICE
+                    + "\n\n> 本地演示引擎只做排版级定向修改；语义级改写与记忆同步需要配置模型后使用。"
+                )
+                yield {"type": "tool", "state": "end", "name": "propose_chapter_edits"}
+            else:
+                text = LOCAL_NOTICE + (
+                    "没有可做的定向修改："
+                    + ("；".join(skipped) if skipped else "这些章节已经是标准排版")
+                    + "。语义级改写需要配置模型后使用。"
+                )
+        elif selection_text.strip() or draft_text.strip():
+            target = "selection" if selection_text.strip() else "draft"
+            old = selection_text if target == "selection" else draft_text
             new_text = _local_rewrite(old)
             edit_payload = build_edit(
                 old, new_text, target,
@@ -766,9 +909,12 @@ async def _stream_local(
                     "语义级润色（换词、加强冲突、改对白）需要配置模型后使用。"
                 )
             else:
+                edit_payloads.append(edit_payload)
                 yield {"type": "tool", "state": "start", "name": "propose_edit"}
                 text = LOCAL_NOTICE + EDIT_NOTICE
                 yield {"type": "tool", "state": "end", "name": "propose_edit"}
+        else:
+            text = LOCAL_NOTICE + "编辑器里还没有可改的正文。先在左侧写一段，或选中要改的段落。"
     elif wants_followup:
         text = LOCAL_NOTICE + _local_followup(message, context)
     elif mode == "deep" and wants_kb:
@@ -820,7 +966,7 @@ async def _stream_local(
     for i in range(0, len(text), 12):
         yield {"type": "delta", "text": text[i:i + 12]}
         await asyncio.sleep(0.008)
-    if edit_payload:
+    for edit_payload in edit_payloads:
         yield {"type": "edit", "edit": edit_payload}
     if refs:
         yield {"type": "refs", "refs": refs}

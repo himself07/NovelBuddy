@@ -35,7 +35,10 @@
     savingPromise: null,
     jobTimer: null,
     selection: '',
-    session: store.get('nb.session', ''),
+    sessions: {},
+    session: '',
+    sessionList: [],
+    acceptingAll: false,
     chapterCache: [],
     contextChapters: [],
     kbNovelIds: store.get('nb.kbNovelIds', []),
@@ -48,8 +51,35 @@
     watchingJobId: null,
   };
 
-  if (!state.session) {
-    state.session = (crypto.randomUUID ? crypto.randomUUID() : 's_' + Date.now());
+  function newSessionId() {
+    return crypto.randomUUID
+      ? crypto.randomUUID()
+      : 's_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  }
+
+  function sessionStoreKey(novelId) {
+    return `nb.sessions.${novelId}`;
+  }
+
+  function ensureSessionsForNovel(novelId) {
+    const stored = store.get(sessionStoreKey(novelId), null);
+    const legacy = store.get('nb.session', '');
+    const sessions = { fast: '', deep: '' };
+    if (stored && typeof stored === 'object') {
+      sessions.fast = String(stored.fast || '');
+      sessions.deep = String(stored.deep || '');
+    }
+    if (!sessions.fast) sessions.fast = legacy || newSessionId();
+    if (!sessions.deep) sessions.deep = legacy || newSessionId();
+    state.sessions = sessions;
+    state.session = sessions[state.mode] || sessions.fast;
+    store.set(sessionStoreKey(novelId), sessions);
+    store.set('nb.session', state.session);
+  }
+
+  function saveSessionsForNovel() {
+    if (!state.current) return;
+    store.set(sessionStoreKey(state.current.id), state.sessions);
     store.set('nb.session', state.session);
   }
 
@@ -270,6 +300,10 @@
     $('#mention-panel').hidden = true;
     const novel = await api(`/api/novels/${id}`);
     state.current = novel;
+    ensureSessionsForNovel(novel.id);
+    state.messages = { fast: [], deep: [] };
+    state.sessionList = [];
+    closeSessionPanel();
     store.set('nb.lastNovel', id);
     $('#doc-title').value = novel.title;
     $('#breadcrumb').innerHTML = `<span class="crumb-dim">工作台</span><span class="crumb-sep">/</span><span class="crumb-now">${escapeHtml(novel.title)}</span>`;
@@ -1091,16 +1125,17 @@
       const steps = payload.steps || [];
       const stepHtml = steps.map((s, i) => `
         <div class="story-step">
-          <div class="ss-head"><b>${i + 1}</b><span>${escapeHtml(s.title || '')}</span></div>
+          <div class="ss-head"><b>${i + 1}</b><span>${escapeHtml(s.title || '')}</span>${s.phase ? `<em class="ss-phase">${escapeHtml(s.phase)}</em>` : ''}</div>
           <p>${escapeHtml(s.description || '')}</p>
           ${(s.substeps || []).length ? `<ul>${s.substeps.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul>` : ''}
         </div>`).join('');
       const lines = payload.lines || {};
       const impact = payload.impact || {};
+      const quotes = (payload.quotes || []).map((q) => (typeof q === 'string' ? { text: q } : q)).filter((q) => q && q.text);
       body = `
         ${section('故事梗概', beat.summary)}
         ${section('主角目标', payload.goal)}
-        <div class="bd-section"><h4>剧情链条</h4><div class="story-steps">${stepHtml || '<p>（暂无分步）</p>'}</div></div>
+        <div class="bd-section"><h4>剧情链条（${steps.length} 点${steps.length < 10 ? ' · 少于 10 点，可编辑补足' : ''}）</h4><div class="story-steps">${stepHtml || '<p>（暂无分步）</p>'}</div></div>
         ${section('最终结局', payload.outcome)}
         ${(lines.bright || lines.dark) ? `<div class="bd-section"><h4>明暗双线</h4>
           ${lines.bright ? `<p><strong>明线：</strong>${escapeHtml(lines.bright)}</p>` : ''}
@@ -1109,9 +1144,11 @@
           ${impact.characters ? `<p><strong>角色：</strong>${escapeHtml(impact.characters)}</p>` : ''}
           ${impact.plot ? `<p><strong>剧情：</strong>${escapeHtml(impact.plot)}</p>` : ''}
           ${impact.world ? `<p><strong>格局：</strong>${escapeHtml(impact.world)}</p>` : ''}</div>` : ''}
+        ${quotes.length ? `<div class="bd-section"><h4>原文摘录</h4>
+          ${quotes.map((q) => `<div class="bd-excerpt bd-quote">${q.chapter ? `<div class="bd-quote-src">${escapeHtml(q.chapter)}</div>` : ''}<div>${escapeHtml(q.text)}</div></div>`).join('')}</div>` : ''}
         <div class="bd-tags">${tags}</div>`;
-      citePrompt = `参考【故事卡·${beat.title}】的剧情链条和明暗双线，帮我设计一段适合我新书的多章剧情。保留节拍（立起期待→危机压迫→绝境蓄力→反转兑现），换掉事件载体和势力名称。`;
-      analyzePrompt = `把【故事卡·${beat.title}】拆成可执行的分章方案：每一章的冲突、信息差、断章钩子分别怎么安排？我的新书设定是：`;
+      citePrompt = `参考【故事卡·${beat.title}】的 10+ 剧情点、原文引用和明暗双线，按「故事卡改编」帮我设计一段适合我新书的多章剧情：保留起承转合/情绪节拍/因果链，换掉人物、世界观和事件载体；改编后再帮我匹配桥段卡细化单章爽点。`;
+      analyzePrompt = `把【故事卡·${beat.title}】的 10+ 剧情点拆成可执行的分章方案：每一章的冲突、信息差、断章钩子分别怎么安排？再按「故事卡改编」换掉原书人物和世界观，我的新书设定是：`;
       actionLabel = '用这个蓝图搭卷纲';
     } else if (kind === 'character') {
       body = `
@@ -1166,12 +1203,15 @@
       </div>
       <div class="modal-body beat-detail">${body}</div>
       <div class="modal-foot">
+        ${kind === 'story' ? `<button class="line-btn" data-action="edit">编辑故事卡</button>` : ''}
         <button class="line-btn" data-action="analyze">${actionLabel}</button>
         <button class="primary-btn" data-action="cite">引用到对话</button>
       </div>
     `, { wide: true });
 
     const root = $('#modal-root');
+    const editBtn = root.querySelector('[data-action="edit"]');
+    if (editBtn) editBtn.addEventListener('click', () => openStoryEditor(beat));
     root.querySelector('[data-action="cite"]').addEventListener('click', () => {
       closeModal();
       switchMode('deep');
@@ -1190,6 +1230,158 @@
     });
   }
 
+  function storyEditorStepHtml(step, idx) {
+    const phase = step.phase || '';
+    const phaseOptions = ['', '起', '承', '转', '合'].map((p) =>
+      `<option value="${p}" ${p === phase ? 'selected' : ''}>${p || '阶段'}</option>`).join('');
+    return `<div class="sf-step" data-step>
+      <div class="sf-step-head">
+        <span class="sf-step-no">${idx + 1}</span>
+        <select data-field="phase">${phaseOptions}</select>
+        <input data-field="title" placeholder="剧情点标题" value="${escapeHtml(step.title || '')}" />
+        <button class="ghost-btn" type="button" data-remove-step>删除</button>
+      </div>
+      <textarea data-field="description" rows="3" placeholder="写清谁因为什么做了什么、对方什么反应、导致什么后果（80-180 字）">${escapeHtml(step.description || '')}</textarea>
+      <textarea data-field="substeps" rows="2" placeholder="关键细节/台词/伏笔，每行一条（可选）">${escapeHtml((step.substeps || []).join('\n'))}</textarea>
+    </div>`;
+  }
+
+  function storyEditorQuoteHtml(quote) {
+    const item = typeof quote === 'string' ? { text: quote } : (quote || {});
+    return `<div class="sf-quote" data-quote>
+      <input data-field="chapter" placeholder="章节（可选）" value="${escapeHtml(item.chapter || '')}" />
+      <textarea data-field="text" rows="2" placeholder="逐字摘录原文短句（8-60 字）">${escapeHtml(item.text || '')}</textarea>
+      <button class="ghost-btn" type="button" data-remove-quote>删除</button>
+    </div>`;
+  }
+
+  function openStoryEditor(beat) {
+    const payload = beat.payload || {};
+    const steps = payload.steps || [];
+    const quotes = payload.quotes || [];
+    const lines = payload.lines || {};
+    const impact = payload.impact || {};
+    const intensity = Number(beat.intensity || 3);
+    const intensityOptions = [1, 2, 3, 4, 5].map((n) =>
+      `<option value="${n}" ${n === intensity ? 'selected' : ''}>${n}</option>`).join('');
+    const modal = openModal(`
+      <div class="modal-head">
+        <div style="flex:1">
+          <h3>编辑故事卡</h3>
+          <p>至少 10 个剧情点；用网文语言写清剧情，可附原文摘录。保存后立即生效并重建检索索引。</p>
+        </div>
+        <button class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body story-form">
+        <div class="sf-grid">
+          <label class="sf-field wide"><span>标题</span><input id="sf-title" value="${escapeHtml(beat.title || '')}" /></label>
+          <label class="sf-field"><span>强度（1-5）</span><select id="sf-intensity">${intensityOptions}</select></label>
+          <label class="sf-field wide"><span>主角目标</span><input id="sf-goal" value="${escapeHtml(payload.goal || '')}" /></label>
+          <label class="sf-field wide"><span>故事梗概（用网文语言讲清起因→目标→阻碍→转折→结局）</span><textarea id="sf-summary" rows="4">${escapeHtml(beat.summary || '')}</textarea></label>
+          <label class="sf-field wide"><span>最终结局</span><textarea id="sf-outcome" rows="2">${escapeHtml(payload.outcome || '')}</textarea></label>
+          <label class="sf-field"><span>明线</span><input id="sf-bright" value="${escapeHtml(lines.bright || '')}" /></label>
+          <label class="sf-field"><span>暗线</span><input id="sf-dark" value="${escapeHtml(lines.dark || '')}" /></label>
+          <label class="sf-field"><span>角色影响</span><input id="sf-impact-characters" value="${escapeHtml(impact.characters || '')}" /></label>
+          <label class="sf-field"><span>剧情影响</span><input id="sf-impact-plot" value="${escapeHtml(impact.plot || '')}" /></label>
+          <label class="sf-field"><span>格局影响</span><input id="sf-impact-world" value="${escapeHtml(impact.world || '')}" /></label>
+          <label class="sf-field wide"><span>标签（逗号分隔）</span><input id="sf-tags" value="${escapeHtml((beat.tags || []).join('，'))}" /></label>
+        </div>
+        <div class="sf-head">
+          <h4>剧情点 <span id="sf-step-count">${steps.length}</span> 点 · 至少 10 点</h4>
+          <button class="line-btn" type="button" id="sf-add-step">＋ 添加剧情点</button>
+        </div>
+        <div id="sf-steps" class="sf-steps">${steps.map(storyEditorStepHtml).join('')}</div>
+        <div class="sf-head">
+          <h4>原文摘录</h4>
+          <button class="line-btn" type="button" id="sf-add-quote">＋ 添加引用</button>
+        </div>
+        <div id="sf-quotes" class="sf-quotes">${quotes.map(storyEditorQuoteHtml).join('')}</div>
+        <div id="sf-status" class="muted"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" data-close>取消</button>
+        <button class="primary-btn" id="sf-save">保存故事卡</button>
+      </div>
+    `, { wide: true });
+
+    const stepsBox = modal.querySelector('#sf-steps');
+    const quotesBox = modal.querySelector('#sf-quotes');
+    const updateCount = () => {
+      const el = modal.querySelector('#sf-step-count');
+      if (el) el.textContent = String(stepsBox.querySelectorAll('[data-step]').length);
+    };
+    modal.querySelector('#sf-add-step').addEventListener('click', () => {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = storyEditorStepHtml({ phase: '', title: '', description: '', substeps: [] }, stepsBox.querySelectorAll('[data-step]').length);
+      stepsBox.appendChild(wrap.firstElementChild);
+      updateCount();
+    });
+    modal.querySelector('#sf-add-quote').addEventListener('click', () => {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = storyEditorQuoteHtml({});
+      quotesBox.appendChild(wrap.firstElementChild);
+    });
+    modal.addEventListener('click', (e) => {
+      const rs = e.target.closest('[data-remove-step]');
+      if (rs) { rs.closest('[data-step]').remove(); updateCount(); return; }
+      const rq = e.target.closest('[data-remove-quote]');
+      if (rq) { rq.closest('[data-quote]').remove(); }
+    });
+    modal.querySelector('#sf-save').addEventListener('click', async () => {
+      const status = modal.querySelector('#sf-status');
+      const val = (sel) => {
+        const el = modal.querySelector(sel);
+        return el ? el.value.trim() : '';
+      };
+      const stepsData = [...stepsBox.querySelectorAll('[data-step]')].map((node) => ({
+        phase: node.querySelector('[data-field="phase"]').value,
+        title: node.querySelector('[data-field="title"]').value.trim(),
+        description: node.querySelector('[data-field="description"]').value.trim(),
+        substeps: node.querySelector('[data-field="substeps"]').value
+          .split('\n').map((x) => x.trim()).filter(Boolean),
+      })).filter((x) => x.title || x.description);
+      if (stepsData.length < 10) {
+        status.textContent = `故事卡至少需要 10 个剧情点（当前 ${stepsData.length} 个）`;
+        status.className = 'err';
+        return;
+      }
+      const quotesData = [...quotesBox.querySelectorAll('[data-quote]')].map((node) => ({
+        chapter: node.querySelector('[data-field="chapter"]').value.trim(),
+        text: node.querySelector('[data-field="text"]').value.trim(),
+      })).filter((q) => q.text);
+      const body = {
+        title: val('#sf-title'),
+        summary: val('#sf-summary'),
+        goal: val('#sf-goal'),
+        outcome: val('#sf-outcome'),
+        steps: stepsData,
+        lines: { bright: val('#sf-bright'), dark: val('#sf-dark') },
+        impact: {
+          characters: val('#sf-impact-characters'),
+          plot: val('#sf-impact-plot'),
+          world: val('#sf-impact-world'),
+        },
+        quotes: quotesData,
+        tags: val('#sf-tags'),
+        intensity: Number(modal.querySelector('#sf-intensity').value || 3),
+      };
+      const btn = modal.querySelector('#sf-save');
+      btn.disabled = true;
+      status.textContent = '保存中…';
+      status.className = 'muted';
+      try {
+        const updated = await api(`/api/beats/${beat.id}`, jsonReq('PUT', body));
+        toast('故事卡已保存');
+        await loadBeats();
+        openBeatModal(updated.id);
+      } catch (err) {
+        status.textContent = `保存失败：${err.message}`;
+        status.className = 'err';
+        btn.disabled = false;
+      }
+    });
+  }
+
   // ---------------------------------------------------------------- chat
 
   const chatScroll = $('#chat-scroll');
@@ -1204,8 +1396,11 @@
     read_draft: '读取正文',
     list_chapters: '查看章节',
     read_chapter: '读取章节',
+    read_chapters: '批量读取章节',
     list_files: '查看文件',
     read_file: '读取文件',
+    read_files: '批量读取文件',
+    read_beats: '批量读取卡片',
     workspace_status: '检查设定',
     recall: '回忆设定',
     list_skills: '查看技能',
@@ -1224,6 +1419,7 @@
     web_search: '联网搜索',
     plot_outline: '生成分章大纲',
     propose_edit: '提交改稿',
+    propose_chapter_edits: '提交定向改稿',
     add_chapter: '新增章节',
     delete_chapter: '删除章节',
     batch_replace: '批量替换',
@@ -1232,20 +1428,37 @@
     delete_file: '删除文件',
     save_inspiration: '保存灵感',
     kb_overview: '查看知识库',
+    match_story_cards: '匹配故事卡',
+    update_story_card: '编辑故事卡',
   };
 
-  function msgKey() {
-    return `nb.msgs.${state.current ? state.current.id : 'none'}.${state.mode}`;
+  function msgKey(mode = state.mode, sessionId = state.session) {
+    const novelId = state.current ? state.current.id : 'none';
+    return `nb.msgs.${novelId}.${sessionId || 'none'}.${mode}`;
   }
 
   function loadMessages() {
-    state.messages[state.mode] = store.get(msgKey(), []);
+    if (!state.current) {
+      state.messages[state.mode] = [];
+      renderMessages();
+      return;
+    }
+    const legacyKey = `nb.msgs.${state.current.id}.${state.mode}`;
+    const legacy = store.get(legacyKey, null);
+    if (legacy !== null) {
+      if (store.get(msgKey(), null) === null) store.set(msgKey(), legacy);
+      store.del(legacyKey);
+    }
+    const stored = store.get(msgKey(), []);
+    state.messages[state.mode] = Array.isArray(stored) ? stored : [];
     renderMessages();
+    updateSessionUi();
     hydrateMessagesFromServer();
   }
 
   function saveMessages() {
-    store.set(msgKey(), state.messages[state.mode]);
+    if (!state.current) return;
+    store.set(msgKey(), state.messages[state.mode] || []);
   }
 
   function historyQuery() {
@@ -1257,16 +1470,37 @@
     return params.toString();
   }
 
+  function serverMessageToLocal(row) {
+    const msg = { role: row.role, content: row.content };
+    const meta = row.meta && typeof row.meta === 'object' ? row.meta : {};
+    if (Array.isArray(meta.tools) && meta.tools.length) msg.tools = meta.tools;
+    if (Array.isArray(meta.refs) && meta.refs.length) msg.refs = meta.refs;
+    if (Array.isArray(meta.edits) && meta.edits.length) msg.edits = meta.edits;
+    return msg;
+  }
+
+  function mergeServerMessage(local, server) {
+    if (!local) return server;
+    if (!server) return local;
+    const out = { ...server, ...local };
+    if (!Array.isArray(local.tools) && Array.isArray(server.tools)) out.tools = server.tools;
+    if (!Array.isArray(local.refs) && Array.isArray(server.refs)) out.refs = server.refs;
+    if (!Array.isArray(local.edits) && Array.isArray(server.edits)) out.edits = server.edits;
+    return out;
+  }
+
   async function hydrateMessagesFromServer() {
     if (!state.current) return;
     const novelId = state.current.id;
     const mode = state.mode;
+    const sessionId = state.session;
     let rows;
     try {
       rows = await api(`/api/history?${historyQuery()}&limit=80`);
     } catch { return; }
-    if (!state.current || state.current.id !== novelId || state.mode !== mode) return;
-    const serverMsgs = (rows || []).map((m) => ({ role: m.role, content: m.content }));
+    if (!state.current || state.current.id !== novelId
+        || state.mode !== mode || state.session !== sessionId) return;
+    const serverMsgs = (rows || []).map(serverMessageToLocal);
     if (!serverMsgs.length) return;
     const local = state.messages[mode] || [];
     if (!local.length) {
@@ -1275,15 +1509,24 @@
       renderMessages();
       return;
     }
-    if (serverMsgs.length > local.length) {
-      const tail = serverMsgs.slice(serverMsgs.length - local.length);
+    if (serverMsgs.length >= local.length) {
+      const offset = serverMsgs.length - local.length;
+      const tail = serverMsgs.slice(offset);
       const same = tail.every((m, i) =>
         m.role === local[i].role && m.content === local[i].content);
-      state.messages[mode] = same
-        ? serverMsgs.slice(0, serverMsgs.length - local.length).concat(local)
-        : serverMsgs;
-      saveMessages();
-      renderMessages();
+      if (same) {
+        const merged = serverMsgs.slice(0, offset)
+          .concat(tail.map((m, i) => mergeServerMessage(local[i], m)));
+        if (JSON.stringify(merged) !== JSON.stringify(local)) {
+          state.messages[mode] = merged;
+          saveMessages();
+          renderMessages();
+        }
+      } else if (serverMsgs.length > local.length) {
+        state.messages[mode] = serverMsgs;
+        saveMessages();
+        renderMessages();
+      }
     }
   }
 
@@ -1303,7 +1546,153 @@
       messagesBox.appendChild(messageNode(msg));
     });
     renderChatEmpty();
+    updateAcceptAllButton();
     scrollChatToBottom(true);
+  }
+
+  function editHasPending(edit) {
+    if (!edit) return false;
+    if ((edit.op || 'edit') === 'edit') {
+      return (edit.hunks || []).some((h) => h.state !== 'accepted');
+    }
+    return edit.state !== 'accepted';
+  }
+
+  function pendingSessionEdits() {
+    const out = [];
+    const seen = new Set();
+    for (const msg of state.messages[state.mode] || []) {
+      for (const edit of (msg.edits || [])) {
+        if (!edit || seen.has(edit.id)) continue;
+        seen.add(edit.id);
+        if (editHasPending(edit)) out.push(edit);
+      }
+    }
+    return out;
+  }
+
+  function updateAcceptAllButton() {
+    const btn = $('#chat-accept-all');
+    if (!btn) return;
+    const editable = state.current && state.current.kind === 'draft';
+    const count = editable ? pendingSessionEdits().length : 0;
+    btn.hidden = count === 0;
+    btn.disabled = state.acceptingAll || state.streaming;
+    btn.textContent = state.acceptingAll ? '接受中…' : `✓ 全部接受${count ? `（${count}）` : ''}`;
+    btn.title = count
+      ? `接受本次会话中的 ${count} 项待确认修改`
+      : '本次会话没有待确认修改';
+  }
+
+  function updateSessionUi() {
+    const panel = $('#session-panel');
+    if (panel && !panel.hidden) renderSessionList();
+    updateAcceptAllButton();
+  }
+
+  function formatSessionTime(value) {
+    if (!value) return '';
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return String(value).replace('T', ' ').slice(0, 16);
+    const pad = (n) => String(n).padStart(2, '0');
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear()
+      && d.getMonth() === now.getMonth()
+      && d.getDate() === now.getDate();
+    const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return sameDay ? time : `${d.getMonth() + 1}/${d.getDate()} ${time}`;
+  }
+
+  function renderSessionList() {
+    const box = $('#session-list');
+    if (!box) return;
+    const list = state.sessionList || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="empty-note" style="padding:10px 8px">还没有历史会话，发送第一条消息后会记录在这里。</div>';
+      return;
+    }
+    box.innerHTML = list.map((s) => {
+      const active = s.id === state.session && s.mode === state.mode;
+      const modeLabel = s.mode === 'deep' ? '深度' : '快速';
+      return `<button class="session-item ${active ? 'active' : ''}" type="button"
+        data-session-id="${escapeHtml(s.id)}" data-session-mode="${escapeHtml(s.mode || 'fast')}">
+        <div class="session-item-top">
+          <span class="session-item-title">${escapeHtml(s.title || '新会话')}</span>
+          <span class="session-mode">${modeLabel}</span>
+        </div>
+        <div class="session-item-preview">${escapeHtml(s.preview || '')}</div>
+        <div class="session-item-meta">${escapeHtml(formatSessionTime(s.updated_at))} · ${Number(s.message_count || 0)} 条</div>
+      </button>`;
+    }).join('');
+  }
+
+  async function loadSessionList() {
+    if (!state.current) return;
+    const box = $('#session-list');
+    if (box) box.innerHTML = '<div class="empty-note" style="padding:10px 8px">加载中…</div>';
+    try {
+      const rows = await api(`/api/sessions?novel_id=${encodeURIComponent(state.current.id)}`);
+      state.sessionList = Array.isArray(rows) ? rows : [];
+      renderSessionList();
+    } catch (err) {
+      if (box) box.innerHTML = `<div class="empty-note" style="padding:10px 8px">加载失败：${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function openSessionPanel() {
+    if (!state.current) return;
+    const panel = $('#session-panel');
+    if (!panel) return;
+    panel.hidden = false;
+    await loadSessionList();
+  }
+
+  function closeSessionPanel() {
+    const panel = $('#session-panel');
+    if (panel) panel.hidden = true;
+  }
+
+  async function openSession(sessionId, mode) {
+    if (!sessionId || state.streaming) return;
+    const nextMode = mode === 'deep' ? 'deep' : 'fast';
+    await flushSave();
+    closeReview();
+    state.sessions[nextMode] = sessionId;
+    state.mode = nextMode;
+    state.session = sessionId;
+    saveSessionsForNovel();
+    store.set('nb.mode', nextMode);
+    state.messages = { fast: [], deep: [] };
+    applyModeUi();
+    closeSessionPanel();
+    loadMessages();
+    toast('已切换会话，可继续对话');
+    $('#chat-input').focus({ preventScroll: true });
+  }
+
+  function startNewSession() {
+    if (state.streaming) return;
+    if (!state.current) { toast('先选择或新建一部作品', 'error'); return; }
+    const id = newSessionId();
+    state.sessions[state.mode] = id;
+    state.session = id;
+    saveSessionsForNovel();
+    state.messages = { fast: [], deep: [] };
+    state.sessionList = [];
+    closeReview();
+    closeSessionPanel();
+    renderMessages();
+    updateSessionUi();
+    toast('已开始新会话，旧会话保留在历史会话中');
+    $('#chat-input').focus({ preventScroll: true });
+  }
+
+  function applyModeUi() {
+    $$('#mode-switch button').forEach((b) => b.classList.toggle('active', b.dataset.mode === state.mode));
+    renderKbScopeChips();
+    if (state.mode !== 'deep') {
+      $('#mode-desc').textContent = '快速对话：聚焦写作本身，不调用知识库。';
+    }
   }
 
   function toolRow(msg) {
@@ -1661,11 +2050,15 @@
     const willChange = op === 'edit'
       ? edit.hunks.some((h) => h.state === 'accepted')
       : edit.state === 'accepted';
-    if (willChange) await ensureEditCheckpoint(edit);
-    if (!(await applyEdit(edit))) {
-      if (op === 'edit') edit.hunks.forEach((h, i) => { h.state = before[i]; });
-      else edit.state = before;
-      return false;
+    const needsApply = op === 'edit' ? (willChange || !!edit.applied) : willChange;
+    if (needsApply) {
+      if (willChange) await ensureEditCheckpoint(edit);
+      if (!(await applyEdit(edit))) {
+        if (op === 'edit') edit.hunks.forEach((h, i) => { h.state = before[i]; });
+        else edit.state = before;
+        return false;
+      }
+      edit.applied = willChange;
     }
     rerenderEditCard(edit);
     rendAllEditCards();
@@ -1673,6 +2066,7 @@
     await refreshFileTree();
     await refreshChapters();
     saveMessages();
+    updateAcceptAllButton();
     if (op === 'edit' && String(edit.path || '').startsWith('章节/')
         && edit.hunks.length && edit.hunks.every((h) => h.state)
         && edit.hunks.some((h) => h.state === 'accepted')) {
@@ -1714,6 +2108,65 @@
       else if (btn.dataset.hunkAct === 'reject') hunk.state = 'rejected';
       else hunk.state = 'pending';
     });
+  }
+
+  async function acceptAllSessionEdits() {
+    if (state.acceptingAll || state.streaming) return;
+    const edits = pendingSessionEdits();
+    if (!edits.length) { updateAcceptAllButton(); return; }
+    if (!state.current || state.current.kind !== 'draft') {
+      toast('改稿只能应用到「我的作品」，参考作品不可编辑', 'error');
+      return;
+    }
+    state.acceptingAll = true;
+    updateAcceptAllButton();
+    let accepted = 0;
+    let failed = 0;
+    try {
+      await flushSave();
+      for (const edit of edits) {
+        const op = edit.op || 'edit';
+        const ok = await applyEditDecision(edit, () => {
+          if (op === 'edit') {
+            (edit.hunks || []).forEach((h) => { h.state = 'accepted'; });
+          } else {
+            edit.state = 'accepted';
+          }
+        });
+        if (ok) accepted += 1;
+        else failed += 1;
+      }
+      if (state.reviewEditId) closeReview();
+      await refreshFileTree();
+      await refreshChapters();
+      if (state.current && state.current.kind === 'draft') {
+        const files = state.files || {};
+        const paths = ['章节', '构思', '记忆', '追踪'].flatMap((folder) =>
+          (files[folder] || []).map((f) => f.path));
+        let target = state.currentFile ? state.currentFile.path : '';
+        if (!target || !paths.includes(target)) {
+          target = ((files['章节'] || [])[0] || (files['构思'] || [])[0] || {}).path || '';
+        }
+        if (target) {
+          await openFile(target, { force: true });
+        } else {
+          state.currentFile = null;
+          editor.value = '';
+          updateWordCount();
+          renderHero();
+          renderFileList();
+        }
+        updateDocMeta();
+      }
+      renderMessages();
+      saveMessages();
+      if (accepted && !failed) toast(`已接受本次会话的 ${accepted} 项修改，已回到编辑状态`);
+      else if (accepted) toast(`已接受 ${accepted} 项修改，${failed} 项未能应用，请查看提示`, 'error');
+      else if (failed) toast('修改未能应用，请检查文件是否已被改动', 'error');
+    } finally {
+      state.acceptingAll = false;
+      updateAcceptAllButton();
+    }
   }
 
   // ---------------------------------------------------------------- review in manuscript
@@ -1897,12 +2350,19 @@
     });
   }
 
+  function copyButtonHtml(disabled = false) {
+    return `<div class="msg-actions"><button type="button" class="msg-copy" data-copy-msg title="复制全文；先划选文字则复制选区" aria-label="复制消息"${disabled ? ' disabled' : ''}>复制</button></div>`;
+  }
+
   function messageNode(msg, streaming = false) {
     const wrap = document.createElement('div');
     wrap.className = `msg ${msg.role}`;
+    wrap._copyText = msg.content || '';
     if (msg.role === 'user') {
       wrap.innerHTML = `<div class="avatar">我</div><div class="bubble"></div>`;
-      wrap.querySelector('.bubble').textContent = msg.content;
+      const bubble = wrap.querySelector('.bubble');
+      bubble.textContent = msg.content;
+      bubble.insertAdjacentHTML('beforeend', copyButtonHtml(!msg.content));
       return wrap;
     }
     wrap.innerHTML = `<div class="avatar">N</div><div class="bubble">
@@ -1911,26 +2371,91 @@
       ${msg.error ? `<div class="msg-error">${escapeHtml(msg.error)}</div>` : ''}
       <div class="edit-slot">${editsRow(msg)}</div>
       <div class="ref-slot">${refsRow(msg)}</div>
+      ${copyButtonHtml(!msg.content)}
     </div>`;
     wrap.querySelector('.tool-slot').innerHTML = toolRow(msg);
     return wrap;
   }
 
   function refreshAssistantNode(node, msg, streaming) {
+    node._copyText = msg.content || '';
     node.querySelector('.tool-slot').innerHTML = toolRow(msg);
     node.querySelector('.ref-slot').innerHTML = refsRow(msg);
     node.querySelector('.edit-slot').innerHTML = editsRow(msg);
     const md = node.querySelector('.md');
     md.innerHTML = renderMarkdown(msg.content);
     md.classList.toggle('stream-caret', !!streaming);
+    const copyBtn = node.querySelector('[data-copy-msg]');
+    if (copyBtn) copyBtn.disabled = !msg.content;
     const err = node.querySelector('.msg-error');
     if (msg.error) {
       if (err) err.textContent = msg.error;
       else node.querySelector('.bubble').insertAdjacentHTML('beforeend', `<div class="msg-error">${escapeHtml(msg.error)}</div>`);
     }
+    updateAcceptAllButton();
   }
 
+  async function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch { /* fall back below */ }
+    }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    area.style.pointerEvents = 'none';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    area.remove();
+    if (!ok) throw new Error('copy failed');
+  }
+
+  async function handleCopyMessage(btn) {
+    const msgNode = btn.closest('.msg');
+    if (!msgNode) return;
+    let text = msgNode._copyText || '';
+    let selected = false;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.rangeCount) {
+      const range = sel.getRangeAt(0);
+      const bubble = msgNode.querySelector('.bubble');
+      if (bubble && bubble.contains(range.commonAncestorContainer)) {
+        const picked = sel.toString();
+        if (picked.trim()) {
+          text = picked;
+          selected = true;
+        }
+      }
+    }
+    if (!text.trim()) return;
+    try {
+      await copyText(text);
+      btn.textContent = '已复制';
+      btn.classList.add('copied');
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => {
+        btn.textContent = '复制';
+        btn.classList.remove('copied');
+      }, 1600);
+      toast(selected ? '已复制选中文字' : '已复制全文');
+    } catch {
+      toast('复制失败，请手动按 Ctrl+C / ⌘C', 'error');
+    }
+  }
+
+  messagesBox.addEventListener('mousedown', (e) => {
+    if (e.target.closest('[data-copy-msg]')) e.preventDefault();
+  });
+
   messagesBox.addEventListener('click', (e) => {
+    const copyBtn = e.target.closest('[data-copy-msg]');
+    if (copyBtn) { handleCopyMessage(copyBtn); return; }
     const editBtn = e.target.closest('[data-hunk-act], [data-edit-act]');
     if (editBtn) { handleEditClick(editBtn); return; }
     const chip = e.target.closest('[data-beat]');
@@ -2109,7 +2634,7 @@
     const picked = state.contextChapters
       .map((i) => state.chapterCache[i]).filter(Boolean);
     box.innerHTML = picked.map((ch) =>
-      `<span class="ctx-chip">${escapeHtml(truncate(ch.title, 14))}` +
+      `<span class="ctx-chip" title="作为上下文；改稿时作为定向修改目标">${escapeHtml(truncate(ch.title, 14))}` +
       `<button data-ctx-remove="${ch.index}" title="移出上下文">×</button></span>`).join('');
     $('#ctx-toggle').classList.toggle('has', picked.length > 0);
   }
@@ -2176,9 +2701,9 @@
     if (!input) return;
     const idx = Number(input.dataset.chapter);
     if (input.checked) {
-      if (state.contextChapters.length >= 3) {
+      if (state.contextChapters.length >= 5) {
         input.checked = false;
-        toast('最多同时加入 3 章上下文', 'error');
+        toast('最多同时加入 5 章上下文/定向修改目标', 'error');
         return;
       }
       if (!state.contextChapters.includes(idx)) state.contextChapters.push(idx);
@@ -2353,11 +2878,15 @@
     if (state.streaming || mode === state.mode) return;
     state.mode = mode;
     store.set('nb.mode', mode);
-    $$('#mode-switch button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
-    renderKbScopeChips();
-    if (mode !== 'deep') {
-      $('#mode-desc').textContent = '快速对话：聚焦写作本身，不调用知识库。';
+    if (!state.sessions[mode]) {
+      state.sessions[mode] = newSessionId();
+      saveSessionsForNovel();
     }
+    state.session = state.sessions[mode];
+    saveSessionsForNovel();
+    state.messages = { fast: [], deep: [] };
+    closeReview();
+    applyModeUi();
     loadMessages();
   }
 
@@ -2365,20 +2894,19 @@
     btn.addEventListener('click', () => switchMode(btn.dataset.mode));
   });
 
-  $('#chat-clear').addEventListener('click', async () => {
-    if (state.streaming) return;
-    state.messages[state.mode] = [];
-    saveMessages();
-    renderMessages();
-    if (state.current) {
-      try {
-        await api(`/api/history?${historyQuery()}`, { method: 'DELETE' });
-      } catch (err) {
-        toast(`清空服务端会话历史失败：${err.message}`, 'error');
-      }
-    }
-    toast('已清空当前对话');
+  $('#chat-new').addEventListener('click', startNewSession);
+  $('#chat-history').addEventListener('click', async () => {
+    const panel = $('#session-panel');
+    if (panel && !panel.hidden) { closeSessionPanel(); return; }
+    await openSessionPanel();
   });
+  $('#session-close').addEventListener('click', closeSessionPanel);
+  $('#session-refresh').addEventListener('click', loadSessionList);
+  $('#session-list').addEventListener('click', (e) => {
+    const item = e.target.closest('[data-session-id]');
+    if (item) openSession(item.dataset.sessionId, item.dataset.sessionMode);
+  });
+  $('#chat-accept-all').addEventListener('click', acceptAllSessionEdits);
 
   function currentSelection() {
     if (!state.current || state.current.kind !== 'draft') return '';
@@ -2517,6 +3045,9 @@
       $('#send').disabled = false;
       refreshAssistantNode(node, assistantMsg, false);
       saveMessages();
+      updateAcceptAllButton();
+      const sessionPanel = $('#session-panel');
+      if (sessionPanel && !sessionPanel.hidden) loadSessionList();
       scrollChatToBottom();
     }
   }

@@ -248,3 +248,165 @@ def test_plot_outline_respects_selected_kb_books(kb_novel_id):
         assert "可参考的同类爽点" not in out
     finally:
         tools.reset_context(token)
+
+
+def test_toolkit_exposes_batch_read_tools():
+    deep = tools.make_toolkit(include_kb=True)
+    deep_names = {t["function"]["name"] for t in asyncio.run(deep.get_tool_schemas())}
+    assert {"read_chapters", "read_files", "read_beats"} <= deep_names
+    fast = tools.make_toolkit(include_kb=False)
+    fast_names = {t["function"]["name"] for t in asyncio.run(fast.get_tool_schemas())}
+    assert {"read_chapters", "read_files"} <= fast_names
+    assert "read_beats" not in fast_names
+
+
+def test_read_chapters_batches_workspace_chapters():
+    files = {
+        "章节/第1章 甲.md": "第1章 甲\n" + "甲" * 120,
+        "章节/第2章 乙.md": "第2章 乙\n" + "乙" * 120,
+        "章节/第3章 丙.md": "第3章 丙\n" + "丙" * 120,
+    }
+    token = tools.set_context({"files": files})
+    try:
+        out = tools.read_chapters("0-1")
+        assert "批量读取 2/2 章" in out
+        assert "第1章 甲" in out and "第2章 乙" in out
+        assert "第3章 丙" not in out
+        assert "章节/第1章 甲.md" in out
+
+        out = tools.read_chapters("1,2", length=60)
+        assert "第2章 乙" in out and "第3章 丙" in out
+        assert "本章还有" in out and "start=" in out
+        assert "部分章节未读完" in out
+
+        bad = tools.read_chapters("99")
+        assert "无效或超出范围" in bad
+        assert "共 3 章" in bad
+    finally:
+        tools.reset_context(token)
+
+
+def test_read_chapters_falls_back_to_editor_draft():
+    draft = "第1章 甲\n正文甲\n\n第2章 乙\n正文乙"
+    token = tools.set_context({"draft": draft})
+    try:
+        out = tools.read_chapters("0-1")
+        assert "第1章 甲" in out and "正文甲" in out
+        assert "第2章 乙" in out and "正文乙" in out
+    finally:
+        tools.reset_context(token)
+
+
+def test_read_files_batches_multiple_files_and_folders():
+    files = {
+        "章节/第1章 甲.md": "第1章 甲\n正文甲",
+        "构思/作品大纲.md": "大纲内容一段",
+        "构思/章节细纲.md": "细纲内容一段",
+        "记忆/人设状态.md": "人设内容一段",
+        "记忆/伏笔记录.md": "伏笔内容一段",
+    }
+    token = tools.set_context({"files": files})
+    try:
+        out = tools.read_files("构思,记忆/人设状态.md")
+        assert "批量读取 3/3 个文件" in out
+        assert "作品大纲" in out and "章节细纲" in out and "人设状态" in out
+        assert "伏笔记录" not in out
+
+        out = tools.read_files("记忆")
+        assert "人设状态" in out and "伏笔记录" in out
+        assert "作品大纲" not in out
+
+        out = tools.read_files("构思/不存在.md,构思/作品大纲.md")
+        assert "未找到" in out and "不存在.md" in out
+        assert "大纲内容一段" in out
+
+        out = tools.read_files("构思/作品大纲.md", start=2, length=3)
+        assert "本次读取 2-5 字" in out
+        assert "read_files(paths=\"构思/作品大纲.md\", start=5)" in out
+    finally:
+        tools.reset_context(token)
+
+
+def test_read_beats_batches_multiple_cards(kb_novel_id):
+    token = tools.set_context({"last_refs": []})
+    try:
+        tools.search_beats("退婚打脸", precision=3, limit=2)
+        refs = tools.current_context()["last_refs"]
+        ids = [r["id"] for r in refs]
+        assert ids
+        out = tools.read_beats(",".join(ids))
+        assert f"批量读取 {len(ids)}/{len(ids)} 张卡片" in out
+        assert "没有找到这张卡片" not in out
+        assert "---" in out
+        assert tools.read_beats("").startswith("beat_ids 不能为空")
+    finally:
+        tools.reset_context(token)
+
+
+def test_prompts_guide_batch_reading_and_raise_iteration_room():
+    from app import agent
+
+    assert "read_chapters" in agent.FAST_SYSTEM
+    assert "read_files" in agent.FAST_SYSTEM
+    assert "read_beats" in agent.DEEP_SYSTEM
+    assert "批量读取优先" in agent.FAST_SYSTEM
+    assert "批量读取优先" in agent.DEEP_SYSTEM
+    assert agent.CHAT_MAX_ITERS >= 12
+
+
+def test_propose_chapter_edits_batches_multiple_chapters_draft():
+    text = "第1章 甲\n正文甲\n\n第2章 乙\n正文乙"
+    token = tools.set_context({"draft": text, "pending_edits": []})
+    try:
+        out = tools.propose_chapter_edits(
+            '[{"chapter": 0, "new_text": "第1章 甲\\n正文甲改"},'
+            ' {"chapter": 1, "new_text": "第2章 乙\\n正文乙改", "note": "只改结尾"}]'
+        )
+        assert "已提交 2/2 章定向改稿" in out
+        assert "记忆/" in out
+        edits = tools.current_context()["pending_edits"]
+        assert len(edits) == 2
+        assert [e["target"] for e in edits] == ["chapter", "chapter"]
+        assert [e["chapter_index"] for e in edits] == [0, 1]
+        assert edits[0]["old_text"].startswith("第1章 甲")
+        assert edits[1]["new_text"].endswith("正文乙改")
+        assert edits[1]["note"] == "只改结尾"
+    finally:
+        tools.reset_context(token)
+
+
+def test_propose_chapter_edits_uses_workspace_paths_and_mapping():
+    files = {
+        "章节/第1章 甲.md": "第1章 甲\n正文甲",
+        "章节/第2章 乙.md": "第2章 乙\n正文乙",
+        "记忆/人设状态.md": "主角：林砚",
+    }
+    token = tools.set_context({"files": files, "draft": files["章节/第1章 甲.md"], "pending_edits": []})
+    try:
+        out = tools.propose_chapter_edits('{"1": "第2章 乙\\n正文乙改"}', note="按作者指令改第2章")
+        assert "已提交 1/1 章定向改稿" in out
+        edit = tools.current_context()["pending_edits"][0]
+        assert edit["target"] == "chapter"
+        assert edit["path"] == "章节/第2章 乙.md"
+        assert edit["file_text"].startswith("第2章 乙")
+        assert edit["note"] == "按作者指令改第2章"
+
+        bad = tools.propose_chapter_edits("not-json")
+        assert "不是合法 JSON" in bad
+        skip = tools.propose_chapter_edits('[{"chapter": 9, "new_text": "x"}]')
+        assert "超出范围" in skip
+        assert len(tools.current_context()["pending_edits"]) == 1
+    finally:
+        tools.reset_context(token)
+
+
+def test_toolkit_and_prompts_expose_targeted_chapter_edits():
+    from app import agent
+
+    deep = tools.make_toolkit(include_kb=True)
+    names = {t["function"]["name"] for t in asyncio.run(deep.get_tool_schemas())}
+    assert "propose_chapter_edits" in names
+    assert "定向修改" in agent.FAST_SYSTEM
+    assert "propose_chapter_edits" in agent.FAST_SYSTEM
+    assert "遵循作者指令" in agent.FAST_SYSTEM
+    assert "记忆无需更新" in agent.FAST_SYSTEM

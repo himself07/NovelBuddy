@@ -25,5 +25,10 @@
 
 - **文件系统当记忆**：新增 `追踪/追踪状态.json`（唯一事实源）+ 自动生成的 `上下文.md`（7 栏状态卡）、`伏笔.md`、`角色状态.md`、`作者真相.md`、`读者已知.md` 双时间线；实现见 `app/story_state.py`，工作区支持 `追踪/` 目录。
 - **写前守卫 / 写后扫描**：`story_pre_write`、`story_post_check`、`update_story_tracking` 工具与 `/api/novels/{id}/story-state|story-check|story-tracking`；缺单章/区间细纲阻断，上一章未入账/追踪过期/伏笔到期提醒，写后扫半截断章、大纲词漏入正文、AI 腔与过于工整的段落。
-- **7 个角色与 5 段式题材包**：`skills/写作工程/SKILL.md` 定义大纲架构师/正文写手/一致性检查员/人设设计师/考据研究员/书稿检索员/拆书抽取员；`skills/写作工程/references/` 提供题材包索引与 10 份代表性题材包（通用长篇、都市脑洞系统、传统玄幻仙侠、历史架空权谋、悬疑灵异、古言宅斗重生、豪门虐恋追妻、短篇复仇打脸、短篇悬疑反转、短篇甜宠暗恋）。
+- **8 个角色与 5 段式题材包**：`skills/写作工程/SKILL.md` 定义大纲架构师/正文写手/审稿编辑/一致性检查员/人设设计师/考据研究员/书稿检索员/拆书抽取员；`skills/写作工程/references/` 提供题材包索引与 10 份代表性题材包（通用长篇、都市脑洞系统、传统玄幻仙侠、历史架空权谋、悬疑灵异、古言宅斗重生、豪门虐恋追妻、短篇复仇打脸、短篇悬疑反转、短篇甜宠暗恋）。
 - 参考仓库：`zenstory-ai/oh-story-claudecode`（MIT）、`tance-mang/chinese-webnovel-skills`（MIT）、`PenglongHuang/chinese-novelist-skill`（MIT）、`lulong-22/novel-writer-skill`（MIT）、`xifeng-novel/novel-doctor`（MIT）。所有内容为本项目按自身工作区、工具和术语重写的方法摘要；未克隆上游仓库进本仓库，后续无需再读取上游文件即可运行。
+
+## 2026-12-21 故事卡标准与核心创作流程
+
+- **故事卡从“简练提纲”升级为可迁移故事弧**：参考 Oh Story 的 story-arc 与 `tance-mang/chinese-webnovel-skills` 的 outline/shuangdian 层级分工，故事卡要求至少 10 个按起承转合排列的剧情点（建议 10–14 点）、200–400 字网文语言完整梗概、主角目标、落地结局、明暗双线、角色/剧情/格局影响，以及 2–4 句逐字来自原文的短摘录（quotes，标注章节）。抽取与审稿 prompt、质量校验、`app/cards.py`、编辑接口与前端编辑表单统一执行该标准。
+- **核心创作顺序**：新增 `skills/故事卡改编/SKILL.md` 与 `match_story_cards` / `update_story_card` 工具，并在 `skills/写作工程/`、`skills/大纲规划/`、`skills/章节创作流程/` 及主 agent 提示词中固定为「先匹配故事卡 → 命中则读完整故事卡并改编成本书剧情骨架 → 再匹配桥段卡细化单章爽点」；单章已有骨架时可直接走桥段卡，未命中故事卡时明确降级到「大纲规划」+ 桥段卡。方法论来自本项目对上述 MIT 仓库的结构迁移思路整理，未新增外部文本复制。

@@ -27,6 +27,13 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "body": "先用 search_beats 找到 beat_id，再读取详情；提取结构而不是搬运句子。",
     },
     {
+        "name": "read_beats", "title": "批量读取卡片详情", "category": "知识库",
+        "read_only": True,
+        "roles": ["大纲架构师", "正文写手", "拆书抽取员"],
+        "description": "一次读取多张桥段卡/故事卡/人设卡的完整内容，节省工具调用轮次。",
+        "body": "命中多张卡时一次传入多个 beat_id（逗号或换行分隔），不要逐张调用 read_beat；超出预算会提示剩余卡片。",
+    },
+    {
         "name": "kb_overview", "title": "知识库概览", "category": "知识库",
         "read_only": True, "roles": ["大纲架构师", "拆书抽取员"],
         "description": "查看知识库规模、收录作品和三类卡片分布。",
@@ -63,6 +70,12 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "body": "章节序号从 0 开始，来自 list_chapters。",
     },
     {
+        "name": "read_chapters", "title": "批量读取章节", "category": "章节",
+        "read_only": True, "roles": ["正文写手", "审稿编辑", "一致性检查员", "书稿检索员"],
+        "description": "一次读取多章正文（含标题行），支持序号区间、分页和总字数预算。",
+        "body": "需要读 2 章及以上时优先用本工具：indices 支持 \"0-2,5\"，留空读全部章节；不要逐章循环调用 read_chapter。",
+    },
+    {
         "name": "list_files", "title": "列出工作区文件", "category": "工作区",
         "read_only": True, "roles": ["正文写手", "大纲架构师", "人设设计师", "书稿检索员"],
         "description": "列出章节/构思/记忆/追踪工作区文件与路径。",
@@ -73,6 +86,12 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "read_only": True, "roles": ["正文写手", "大纲架构师", "人设设计师", "考据研究员", "书稿检索员"],
         "description": "读取工作区里的一个文件（章节/构思/记忆/追踪），支持分页。",
         "body": "长文件分页读；上下文已有筛选摘要时只读需要的部分。",
+    },
+    {
+        "name": "read_files", "title": "批量读取工作区文件", "category": "工作区",
+        "read_only": True, "roles": ["正文写手", "大纲架构师", "人设设计师", "考据研究员", "书稿检索员"],
+        "description": "一次读取多个工作区文件或整个目录（如 构思/、记忆/），支持分页和总字数预算。",
+        "body": "需要读 2 个及以上文件时优先用本工具：paths 用逗号/换行分隔，也可直接写目录名；不要逐个调用 read_file。",
     },
     {
         "name": "write_file", "title": "改写工作区文件", "category": "工作区",
@@ -147,6 +166,18 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "body": "不要手改追踪/上下文.md 等派生文件；摘要写清变化、后果与谁知道/不知道。",
     },
     {
+        "name": "match_story_cards", "title": "匹配故事卡", "category": "知识库",
+        "read_only": True, "roles": ["大纲架构师", "正文写手", "拆书抽取员"],
+        "description": "核心创作流程第一步：先匹配故事卡，命中后读取故事卡并改编，再用桥段卡细化单章爽点。",
+        "body": "规划卷/多章剧情/开书/卡文找骨架时先调用；命中后用 read_beat 读完整故事卡，再按「故事卡改编」换掉人物/世界观/事件，最后用 search_beats(kind=\"trope\") 匹配桥段卡。",
+    },
+    {
+        "name": "update_story_card", "title": "编辑故事卡", "category": "知识库",
+        "read_only": False, "roles": ["大纲架构师", "拆书抽取员", "审稿编辑"],
+        "description": "编辑故事卡字段（标题/梗概/目标/结局/10+剧情点/明暗线/影响/原文引用/标签/强度）。",
+        "body": "用户要求修改某张故事卡时使用；先用 read_beat 读完整内容，再只提交要改的字段；至少保留 10 个剧情点。",
+    },
+    {
         "name": "editor_review", "title": "审稿编辑规则体检", "category": "审稿",
         "read_only": True,
         "roles": ["审稿编辑"],
@@ -158,6 +189,12 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "read_only": False, "roles": ["正文写手", "审稿编辑", "一致性检查员"],
         "description": "把改稿提交到编辑器，逐段差异由作者接受或拒绝。",
         "body": "审稿默认只出意见；只有作者明确要求修改时才提交改稿。",
+    },
+    {
+        "name": "propose_chapter_edits", "title": "批量提交定向改稿", "category": "正文",
+        "read_only": False, "roles": ["正文写手", "审稿编辑", "一致性检查员"],
+        "description": "一次提交一章或多章的定向改稿提案，每章给出完整新文本（含标题行）。",
+        "body": "作者点名某章或某几章修改时优先使用：严格按作者指令只改点名章节，不擅自改未点名章节/主线/人设/结局；多章只占一次工具调用。提交后同一轮必须同步更新受影响的 记忆/ 文件。",
     },
     {
         "name": "add_chapter", "title": "新增章节", "category": "章节",

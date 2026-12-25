@@ -160,7 +160,7 @@
     <div class="cards" id="cards"></div>
 
     <section id="model-section">
-      <h2>Agent 模型配置 <span class="hint" id="model-active">配置后立即生效；Key 仅保存在本机 data/model_config.json（已加入 .gitignore）</span></h2>
+      <h2>Agent 模型配置 <span class="hint" id="model-active">配置后立即生效；页面保存会写入项目根目录 .env（已加入 .gitignore）</span></h2>
       <div class="panel model-panel">
         <div class="model-grid">
           <label class="model-field">
@@ -169,7 +169,7 @@
           </label>
           <label class="model-field">
             <span>模型名</span>
-            <input id="model-model" placeholder="例如 deepseek-chat / glm-4-plus" />
+            <input id="model-model" placeholder="例如 deepseek-chat / gemini-3.8-flash / glm-4-plus" />
           </label>
           <label class="model-field wide">
             <span>API Key</span>
@@ -187,7 +187,7 @@
         <div class="row model-actions">
           <button id="model-save" class="primary">保存并立即生效</button>
           <button id="model-test">测试连接</button>
-          <button id="model-clear" class="danger-btn">清除后台配置（跟随 .env）</button>
+          <button id="model-clear" class="danger-btn">清除页面选择（自动识别 .env）</button>
           <span id="model-status" class="muted"></span>
         </div>
         <div class="model-note muted" id="model-note"></div>
